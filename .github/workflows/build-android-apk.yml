@@ -31,9 +31,64 @@ jobs:
       - run: flutter pub get
       - name: Analyze application code
         run: flutter analyze --no-fatal-infos lib
-      - run: flutter build apk --debug
+      - name: Require permanent signing credentials
+        env:
+          KEYSTORE_BASE64: ${{ secrets.GPS_MANCHE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.GPS_MANCHE_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.GPS_MANCHE_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.GPS_MANCHE_KEY_ALIAS }}
+        run: |
+          for var in KEYSTORE_BASE64 STORE_PASSWORD KEY_PASSWORD KEY_ALIAS; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Missing GitHub Actions signing secret: $var"
+              exit 1
+            fi
+          done
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/gps-manche-release.jks
+          chmod 600 android/app/gps-manche-release.jks
+      - name: Configure Android release signing
+        env:
+          STORE_PASSWORD: ${{ secrets.GPS_MANCHE_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.GPS_MANCHE_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.GPS_MANCHE_KEY_ALIAS }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          import re
+          p = Path('android/app/build.gradle.kts')
+          s = p.read_text()
+          if 'signingConfig = signingConfigs.getByName("debug")' not in s:
+              raise SystemExit("Unexpected Flutter Android Gradle template; refusing unsigned build")
+          block = '''
+              signingConfigs {
+                  create("gpsMancheRelease") {
+                      storeFile = file("gps-manche-release.jks")
+                      storePassword = System.getenv("STORE_PASSWORD")
+                      keyAlias = System.getenv("KEY_ALIAS")
+                      keyPassword = System.getenv("KEY_PASSWORD")
+                  }
+              }
+          '''
+          s = s.replace('    buildTypes {', block + '    buildTypes {', 1)
+          s = s.replace('signingConfig = signingConfigs.getByName("debug")', 'signingConfig = signingConfigs.getByName("gpsMancheRelease")', 1)
+          p.write_text(s)
+          PY
+      - name: Build permanently signed release APK
+        env:
+          STORE_PASSWORD: ${{ secrets.GPS_MANCHE_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.GPS_MANCHE_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.GPS_MANCHE_KEY_ALIAS }}
+        run: flutter build apk --release
+      - name: Verify APK signing certificate
+        run: |
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
+          "$APKSIGNER" verify --verbose --print-certs build/app/outputs/flutter-apk/app-release.apk
+      - name: Remove temporary signing material
+        if: always()
+        run: rm -f android/app/gps-manche-release.jks
       - uses: actions/upload-artifact@v4
         with:
-          name: gps-manche-debug-apk
-          path: build/app/outputs/flutter-apk/app-debug.apk
+          name: gps-manche-signed-release-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
