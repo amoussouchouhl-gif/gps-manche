@@ -96,11 +96,30 @@ class _MapScreenState extends State<MapScreen> {
         setState(() => _message = 'Autorisation GPS refusée.');
         return;
       }
-      final p = await Geolocator.getCurrentPosition();
+      Position p = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(accuracy: LocationAccuracy.best),
+      );
+      // Refuse an obviously coarse first fix and wait briefly for a better one.
+      if (p.accuracy > 50) {
+        setState(() => _message = 'Position imprécise (${p.accuracy.round()} m). Recherche GPS en cours…');
+        try {
+          p = await Geolocator.getPositionStream(
+            locationSettings: const LocationSettings(
+              accuracy: LocationAccuracy.best,
+              distanceFilter: 0,
+            ),
+          ).firstWhere((fix) => fix.accuracy <= 50)
+              .timeout(const Duration(seconds: 15));
+        } catch (_) {
+          if (mounted) setState(() => _message =
+              'Position encore imprécise. Réessayez dans quelques secondes.');
+          return;
+        }
+      }
       final point = LatLng(p.latitude, p.longitude);
       setState(() {
         _position = point;
-        _message = 'Position GPS obtenue.';
+        _message = 'Position GPS : précision estimée ±${p.accuracy.round()} m.';
       });
       _controller.move(point, 15);
     } catch (_) {
