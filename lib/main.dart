@@ -35,6 +35,8 @@ class _MapScreenState extends State<MapScreen> {
   final TextEditingController _search = TextEditingController();
   LatLng? _selected;
   LatLng? _position;
+  List<LatLng> _route = [];
+  bool _routing = false;
   String _message = 'Recherchez une adresse dans la Manche.';
   bool _busy = false;
   Timer? _timer;
@@ -78,6 +80,7 @@ class _MapScreenState extends State<MapScreen> {
     setState(() {
       _search.text = (p['label'] ?? '').toString();
       _selected = point;
+      _route = [];
       _suggestions = [];
       _message = _search.text;
     });
@@ -120,6 +123,7 @@ class _MapScreenState extends State<MapScreen> {
       final props = match['properties'] as Map<String, dynamic>;
       setState(() {
         _selected = point;
+        _route = [];
         _message = (props['label'] ?? 'Adresse trouvée').toString();
       });
       _controller.move(point, 16);
@@ -176,6 +180,60 @@ class _MapScreenState extends State<MapScreen> {
     }
   }
 
+
+  Future<void> _calculateRoute() async {
+    if (_selected == null) {
+      setState(() => _message = 'Choisissez une destination.');
+      return;
+    }
+    if (_position == null) {
+      setState(() => _message = 'Localisez-vous avec le bouton GPS avant de calculer le trajet.');
+      return;
+    }
+    if (_routing) return;
+    setState(() => _routing = true);
+    try {
+      final start = _position!;
+      final end = _selected!;
+      // Public OSRM demo endpoint: prototype only, not a production SLA.
+      final coordinates =
+          '${start.longitude},${start.latitude};${end.longitude},${end.latitude}';
+      final uri = Uri.https('router.project-osrm.org',
+          '/route/v1/driving/$coordinates',
+          {'overview': 'full', 'geometries': 'geojson', 'steps': 'false'});
+      final response = await http.get(uri).timeout(const Duration(seconds: 20));
+      if (response.statusCode != 200) throw Exception('HTTP');
+      final payload = jsonDecode(response.body) as Map<String, dynamic>;
+      final routes = payload['routes'] as List<dynamic>? ?? [];
+      if (payload['code'] != 'Ok' || routes.isEmpty) throw Exception('No route');
+      final route = routes.first as Map<String, dynamic>;
+      final geometry = route['geometry'] as Map<String, dynamic>;
+      final coordinatesList = geometry['coordinates'] as List<dynamic>;
+      final points = coordinatesList.map((raw) {
+        final xy = raw as List<dynamic>;
+        return LatLng((xy[1] as num).toDouble(), (xy[0] as num).toDouble());
+      }).toList();
+      if (!mounted || points.isEmpty) return;
+      final distanceKm = (route['distance'] as num).toDouble() / 1000;
+      final minutes = ((route['duration'] as num).toDouble() / 60).round();
+      setState(() {
+        _route = points;
+        _message = 'Trajet estimé : ${distanceKm.toStringAsFixed(1)} km, environ $minutes min. Sans guidage.';
+      });
+      _controller.fitCamera(CameraFit.coordinates(
+        coordinates: points,
+        padding: const EdgeInsets.all(36),
+      ));
+    } catch (_) {
+      if (mounted) setState(() {
+        _route = [];
+        _message = 'Itinéraire indisponible. Vérifiez la connexion et réessayez.';
+      });
+    } finally {
+      if (mounted) setState(() => _routing = false);
+    }
+  }
+
   @override
   void dispose() {
     _timer?.cancel();
@@ -214,6 +272,15 @@ class _MapScreenState extends State<MapScreen> {
             ),
           ]),
         ),
+        if (_selected != null)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: FilledButton.icon(
+              onPressed: _routing ? null : _calculateRoute,
+              icon: const Icon(Icons.directions_car),
+              label: Text(_routing ? 'Calcul du trajet…' : 'Y aller'),
+            ),
+          ),
         if (_suggestions.isNotEmpty)
           ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 210),
@@ -243,6 +310,10 @@ class _MapScreenState extends State<MapScreen> {
               urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
               userAgentPackageName: 'fr.gpsmanche.app',
             ),
+            if (_route.isNotEmpty)
+              PolylineLayer(polylines: [
+                Polyline(points: _route, strokeWidth: 5, color: Colors.blue),
+              ]),
             MarkerLayer(markers: [
               if (_selected != null)
                 Marker(point: _selected!, width: 44, height: 44,
