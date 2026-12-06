@@ -1,0 +1,20 @@
+name: Audit réel BAN et OSM Saint-Lô
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'prototype_ban_osm/real_osm_comparison.py'
+      - '.github/workflows/real-osm-manche.yml'
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Installer la projection
+        run: python -m pip install -r prototype_ban_osm/requirements.txt
+      - name: Mesurer les distances sur les données réelles
+        run: python prototype_ban_osm/real_osm_comparison.py
