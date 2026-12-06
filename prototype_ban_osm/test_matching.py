@@ -1,0 +1,48 @@
+import unittest
+from matching import Segment, AddressMatch, propagate_between_junctions
+
+
+class MatchingTests(unittest.TestCase):
+    def test_stops_at_junctions_both_sides(self):
+        edges = [
+            Segment("left", "L", "A"),
+            Segment("a", "A", "B"),
+            Segment("b", "B", "C"),
+            Segment("c", "C", "D"),
+            Segment("right", "D", "R"),
+            Segment("side_a", "A", "X"),
+            Segment("side_d", "D", "Y"),
+        ]
+        points = [
+            AddressMatch("voie1", "50001", "b", "addr1", 0.99),
+            AddressMatch("voie1", "50001", "b", "addr2", 0.98),
+        ]
+        result = propagate_between_junctions(edges, points)
+        self.assertEqual({x.segment_id for x in result}, {"a", "b", "c"})
+
+    def test_requires_two_distinct_addresses(self):
+        edges = [Segment("a", "A", "B")]
+        matches = [AddressMatch("v", "50", "a", "1", 0.99)]
+        self.assertEqual(propagate_between_junctions(edges, matches), [])
+
+    def test_low_confidence_is_ignored(self):
+        edges = [Segment("a", "A", "B")]
+        matches = [
+            AddressMatch("v", "50", "a", "1", 0.99),
+            AddressMatch("v", "50", "a", "2", 0.50),
+        ]
+        self.assertEqual(propagate_between_junctions(edges, matches), [])
+
+    def test_conflicting_names_are_not_assigned(self):
+        edges = [Segment("a", "A", "B")]
+        matches = [
+            AddressMatch("v1", "50", "a", "1", 0.99),
+            AddressMatch("v1", "50", "a", "2", 0.99),
+            AddressMatch("v2", "50", "a", "3", 0.99),
+            AddressMatch("v2", "50", "a", "4", 0.99),
+        ]
+        self.assertEqual(propagate_between_junctions(edges, matches), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
