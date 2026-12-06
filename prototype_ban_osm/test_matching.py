@@ -66,6 +66,26 @@ class MatchingTests(unittest.TestCase):
         ]
         self.assertEqual(propagate_between_junctions(edges, matches), [])
 
+    def test_two_addresses_on_opposite_sides_of_junction_do_not_qualify(self):
+        edges = [
+            Segment("left", "A", "J"),
+            Segment("right", "J", "B"),
+            Segment("branch", "J", "C"),
+        ]
+        matches = [
+            AddressMatch("same_voie", "50001", "left", "addr1", 0.99),
+            AddressMatch("same_voie", "50001", "right", "addr2", 0.99),
+        ]
+        self.assertEqual(propagate_between_junctions(edges, matches), [])
+
+    def test_two_addresses_on_disconnected_roads_do_not_qualify(self):
+        edges = [Segment("a", "A", "B"), Segment("b", "X", "Y")]
+        matches = [
+            AddressMatch("same_voie", "50001", "a", "addr1", 0.99),
+            AddressMatch("same_voie", "50001", "b", "addr2", 0.99),
+        ]
+        self.assertEqual(propagate_between_junctions(edges, matches), [])
+
     def test_unknown_segment_is_rejected(self):
         with self.assertRaises(ValueError):
             propagate_between_junctions(
