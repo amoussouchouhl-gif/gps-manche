@@ -26,3 +26,6 @@ différent de deux et les conflits entre voies ne sont pas attribués.
 - Aucun APK Android n'est produit par ce prototype.
 
 Il s'agit d'une **preuve de concept**, non d'un moteur cartographique validé.
+
+## Nouveau module de candidats géométriques
+Le fichier `snap.py` recherche un tronçon proche d'un point BAN dans un **système projeté métrique** (par exemple Lambert-93), et refuse les cas où deux routes sont presque aussi proches. Les seuils de 30 m et 5 m sont provisoires. Ce module ne prouve pas la desserte de l'adresse et ne doit pas alimenter automatiquement la propagation sans validation supplémentaire. Les tests sont synthétiques, pas encore fondés sur des données réelles de la Manche.
