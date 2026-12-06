@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -36,6 +37,54 @@ class _MapScreenState extends State<MapScreen> {
   LatLng? _position;
   String _message = 'Recherchez une adresse dans la Manche.';
   bool _busy = false;
+  Timer? _timer;
+  int _request = 0;
+  List<Map<String, dynamic>> _suggestions = [];
+
+  void _suggest(String query) {
+    _timer?.cancel();
+    final id = ++_request;
+    if (query.trim().length < 3) {
+      setState(() => _suggestions = []);
+      return;
+    }
+    _timer = Timer(const Duration(milliseconds: 350), () async {
+      try {
+        final uri = Uri.https('data.geopf.fr', '/geocodage/search',
+            {'q': query.trim(), 'limit': '10'});
+        final response = await http.get(uri).timeout(const Duration(seconds: 8));
+        if (response.statusCode != 200) return;
+        final features = (jsonDecode(response.body) as Map<String, dynamic>)['features']
+            as List<dynamic>? ?? [];
+        final matches = features.cast<Map<String, dynamic>>().where((feature) {
+          final p = feature['properties'] as Map<String, dynamic>? ?? {};
+          return (p['citycode'] ?? '').toString().startsWith('50') ||
+              (p['postcode'] ?? '').toString().startsWith('50');
+        }).take(5).toList();
+        if (mounted && id == _request) setState(() => _suggestions = matches);
+      } catch (_) {
+        if (mounted && id == _request) setState(() => _suggestions = []);
+      }
+    });
+  }
+
+  void _selectSuggestion(Map<String, dynamic> feature) {
+    final p = feature['properties'] as Map<String, dynamic>? ?? {};
+    final coords = (feature['geometry'] as Map<String, dynamic>)['coordinates']
+        as List<dynamic>;
+    final point = LatLng((coords[1] as num).toDouble(), (coords[0] as num).toDouble());
+    _timer?.cancel();
+    ++_request;
+    setState(() {
+      _search.text = (p['label'] ?? '').toString();
+      _selected = point;
+      _suggestions = [];
+      _message = _search.text;
+    });
+    FocusScope.of(context).unfocus();
+    _controller.move(point, 16);
+  }
+
 
   Future<void> _findAddress() async {
     final query = _search.text.trim();
@@ -129,6 +178,7 @@ class _MapScreenState extends State<MapScreen> {
 
   @override
   void dispose() {
+    _timer?.cancel();
     _search.dispose();
     _controller.dispose();
     super.dispose();
@@ -144,6 +194,7 @@ class _MapScreenState extends State<MapScreen> {
           child: Row(children: [
             Expanded(child: TextField(
               controller: _search,
+              onChanged: _suggest,
               textInputAction: TextInputAction.search,
               onSubmitted: (_) => _findAddress(),
               decoration: const InputDecoration(
@@ -163,6 +214,24 @@ class _MapScreenState extends State<MapScreen> {
             ),
           ]),
         ),
+        if (_suggestions.isNotEmpty)
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 210),
+            child: ListView.builder(
+              shrinkWrap: true,
+              itemCount: _suggestions.length,
+              itemBuilder: (context, index) {
+                final feature = _suggestions[index];
+                final p = feature['properties'] as Map<String, dynamic>? ?? {};
+                return ListTile(
+                  dense: true,
+                  leading: const Icon(Icons.place_outlined),
+                  title: Text((p['label'] ?? 'Adresse').toString()),
+                  onTap: () => _selectSuggestion(feature),
+                );
+              },
+            ),
+          ),
         Expanded(child: FlutterMap(
           mapController: _controller,
           options: const MapOptions(
