@@ -44,5 +44,35 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(propagate_between_junctions(edges, matches), [])
 
 
+    def test_no_propagation_past_first_junction(self):
+        edges = [
+            Segment("a", "A", "B"),
+            Segment("b", "B", "C"),
+            Segment("branch", "B", "D"),
+            Segment("c", "C", "E"),
+        ]
+        matches = [
+            AddressMatch("v", "50", "a", "1", 0.99),
+            AddressMatch("v", "50", "a", "2", 0.99),
+        ]
+        result = propagate_between_junctions(edges, matches)
+        self.assertEqual({x.segment_id for x in result}, {"a"})
+
+    def test_duplicate_address_does_not_count_twice(self):
+        edges = [Segment("a", "A", "B")]
+        matches = [
+            AddressMatch("v", "50", "a", "1", 0.99),
+            AddressMatch("v", "50", "a", "1", 0.99),
+        ]
+        self.assertEqual(propagate_between_junctions(edges, matches), [])
+
+    def test_unknown_segment_is_rejected(self):
+        with self.assertRaises(ValueError):
+            propagate_between_junctions(
+                [Segment("a", "A", "B")],
+                [AddressMatch("v", "50", "missing", "1", 0.99)],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
