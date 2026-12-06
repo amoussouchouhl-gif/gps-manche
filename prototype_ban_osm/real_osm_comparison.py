@@ -14,7 +14,11 @@ import urllib.request
 from pyproj import Transformer
 
 BAN_URL = "https://adresse.data.gouv.fr/data/ban/adresses/latest/csv/adresses-50.csv.gz"
-OVERPASS_URL = "https://overpass.kumi.systems/api/interpreter"
+OVERPASS_URLS = (
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass.nchc.org.tw/api/interpreter",
+)
 # south, west, north, east: compact Saint-Lô sample
 BBOX = (49.108, -1.106, 49.119, -1.088)
 PROJECT = Transformer.from_crs("EPSG:4326", "EPSG:2154", always_xy=True)
@@ -27,7 +31,28 @@ def point_segment_distance(px, py, ax, ay, bx, by):
     return ((px - ax - t * dx) ** 2 + (py - ay - t * dy) ** 2) ** 0.5
 
 
-def audit(ban_url=BAN_URL, overpass_url=OVERPASS_URL):
+def fetch_overpass(query, endpoints=OVERPASS_URLS):
+    """Try independent endpoints, validating JSON and Overpass payload shape."""
+    failures = []
+    for endpoint in endpoints:
+        try:
+            request = urllib.request.Request(
+                endpoint,
+                data=urllib.parse.urlencode({"data": query}).encode(),
+                headers={"User-Agent": "GPSMancheResearch/0.1 (noncommercial QA)",
+                         "Accept": "application/json"})
+            with urllib.request.urlopen(request, timeout=45) as response:
+                body = response.read()
+            payload = json.loads(body)
+            if not isinstance(payload, dict) or not isinstance(payload.get("elements"), list):
+                raise ValueError("JSON without Overpass elements array")
+            return payload
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            failures.append(f"{endpoint}: {type(exc).__name__}: {exc}")
+    raise RuntimeError("All Overpass endpoints failed: " + "; ".join(failures))
+
+
+def audit(ban_url=BAN_URL, overpass_endpoints=OVERPASS_URLS):
     with urllib.request.urlopen(ban_url, timeout=90) as response:
         compressed = response.read()
     points = []
@@ -45,10 +70,7 @@ def audit(ban_url=BAN_URL, overpass_url=OVERPASS_URL):
     query = ('[out:json][timeout:60];way["highway"]["highway"!~'
              '"footway|path|cycleway|steps|construction|proposed"]'
              f'({BBOX[0]},{BBOX[1]},{BBOX[2]},{BBOX[3]});out geom;')
-    request = urllib.request.Request(overpass_url, data=urllib.parse.urlencode({"data": query}).encode(),
-                                     headers={"User-Agent": "GPSMancheResearch/0.1 (noncommercial QA)"})
-    with urllib.request.urlopen(request, timeout=90) as response:
-        osm = json.load(response)
+    osm = fetch_overpass(query, overpass_endpoints)
     segments = []
     ways = 0
     for element in osm.get("elements", []):
