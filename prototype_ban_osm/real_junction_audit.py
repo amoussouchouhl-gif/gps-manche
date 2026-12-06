@@ -45,35 +45,56 @@ def audit():
         degree[edge.start] += 1
         degree[edge.end] += 1
     junctions = {node for node, count in degree.items() if count >= 3}
-    # Seed an actual edge touching a real intersection. Two distinct synthetic
-    # addresses are used ONLY to exercise the graph algorithm, never to
-    # approve a BAN name on real data.
-    candidates = [edge for edge in graph.edges
-                  if edge.start in junctions or edge.end in junctions]
-    if not candidates:
+    # Exercise many real intersection approaches, using synthetic BAN seeds.
+    # Sample different junctions rather than several edges of the same node.
+    incident = {}
+    for edge in graph.edges:
+        incident.setdefault(edge.start, []).append(edge.osm_id)
+        incident.setdefault(edge.end, []).append(edge.osm_id)
+    edges_by_id = {edge.osm_id: edge for edge in graph.edges}
+    selected = []
+    for node in sorted(junctions):
+        selected.append((node, edges_by_id[incident[node][0]]))
+        if len(selected) == 50:
+            break
+    if not selected:
         raise ValueError("No real OSM intersection found")
-    edge = candidates[0]
-    matches = [
-        AddressMatch("SYNTHETIC", "50000", edge.osm_id, "test-1", .99),
-        AddressMatch("SYNTHETIC", "50000", edge.osm_id, "test-2", .99),
-    ]
-    assigned = propagate_between_junctions(graph.edges, matches)
-    assigned_ids = {item.segment_id for item in assigned}
-    if edge.osm_id not in assigned_ids:
-        raise AssertionError("Seeded road not assigned")
-    # A junction is a hard boundary. No other incident edge at a seeded
-    # junction may be assigned merely by crossing that junction.
-    by_id = {item.osm_id: item for item in graph.edges}
-    for node in (edge.start, edge.end):
-        if node in junctions:
-            for neighbor in graph.edges:
-                if neighbor.osm_id != edge.osm_id and node in (neighbor.start, neighbor.end):
-                    if neighbor.osm_id in assigned_ids:
-                        raise AssertionError("Propagation crossed a real OSM junction")
+    total_assigned = 0
+    for case_number, (junction, edge) in enumerate(selected):
+        matches = [
+            AddressMatch("SYNTHETIC", "50000", edge.osm_id,
+                         f"test-{case_number}-1", .99),
+            AddressMatch("SYNTHETIC", "50000", edge.osm_id,
+                         f"test-{case_number}-2", .99),
+        ]
+        assigned_ids = {
+            item.segment_id
+            for item in propagate_between_junctions(graph.edges, matches)
+        }
+        if edge.osm_id not in assigned_ids:
+            raise AssertionError(f"Seed not assigned in case {case_number}")
+        for other in incident[junction]:
+            if other != edge.osm_id and other in assigned_ids:
+                raise AssertionError(
+                    f"Crossed real OSM junction {junction}, case {case_number}"
+                )
+        # Also verify every intersection touched by any assigned edge.
+        # An assigned stretch must never contain two distinct edges incident
+        # to the same junction, except when separately seeded (not here).
+        for assigned_id in assigned_ids:
+            segment = edges_by_id[assigned_id]
+            for endpoint in (segment.start, segment.end):
+                if endpoint in junctions:
+                    if any(other != assigned_id and other in assigned_ids
+                           for other in incident[endpoint]):
+                        raise AssertionError(
+                            f"Crossed junction {endpoint}, case {case_number}"
+                        )
+        total_assigned += len(assigned_ids)
     return {"area": "Saint-Lô", "real_osm_edges": len(graph.edges),
             "real_osm_junction_nodes": len(junctions),
-            "controlled_seed_edge": edge.osm_id,
-            "assigned_edges_within_intersections": len(assigned_ids),
+            "controlled_junction_cases": len(selected),
+            "total_assigned_edges_across_cases": total_assigned,
             "junction_boundary_check": "PASS",
             "warning": "Synthetic seeds; does not prove real BAN street-name assignment"}
 
