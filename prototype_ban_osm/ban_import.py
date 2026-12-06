@@ -18,7 +18,9 @@ class BanAddress:
 
 
 def read_ban_csv(csv_text: str, department_prefix="50") -> list[BanAddress]:
-    reader = csv.DictReader(StringIO(csv_text))
+    header = csv_text.splitlines()[0] if csv_text.splitlines() else ""
+    delimiter = ";" if header.count(";") > header.count(",") else ","
+    reader = csv.DictReader(StringIO(csv_text.lstrip("\\ufeff")), delimiter=delimiter)
     required = {"id", "id_fantoir", "code_insee", "lon", "lat"}
     if not required.issubset(reader.fieldnames or []):
         raise ValueError("Missing BAN CSV columns")
