@@ -18,6 +18,16 @@ class BanImportTests(unittest.TestCase):
         content = "id,id_fantoir,code_insee,lon,lat\na,v,50001,999,49\nb,v,50001,foo,49\n"
         self.assertEqual(read_ban_csv(content), [])
 
+    def test_official_semicolon_delimiter_and_bom(self):
+        content = (
+            "\\ufeffid;id_fantoir;code_insee;lon;lat\\n"
+            "a;500010001;50001;-1.5;49.2\\n"
+            "b;;50001;-1.4;49.1\\n"
+        )
+        # Explicit BOM character in a BAN-style semicolon export.
+        content = content.replace("\\\\ufeff", chr(0xfeff)).replace("\\\\n", "\\n")
+        self.assertEqual([a.address_id for a in read_ban_csv(content)], ["a"])
+
     def test_missing_columns(self):
         with self.assertRaises(ValueError):
             read_ban_csv("id,lat\na,49\n")
