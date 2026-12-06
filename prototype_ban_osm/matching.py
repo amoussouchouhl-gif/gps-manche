@@ -58,27 +58,40 @@ def propagate_between_junctions(segments, matches, min_confidence=0.85):
             raise ValueError("Unknown OSM segment")
         if m.confidence >= min_confidence and by_id[m.segment_id].routable:
             grouped[(m.ban_voie_id, m.commune_id)][m.segment_id].add(m.address_id)
-    qualified = {
-        key: set(seeds)
-        for key, seeds in grouped.items()
-        if len(set().union(*seeds.values())) >= 2
-    }
+    # First split the road graph into stretches bounded by intersections.
+    # Two BAN addresses must belong to the SAME stretch; otherwise two
+    # unrelated addresses could incorrectly authorize two distant roads.
+    components = []
+    component_of = {}
+    for sid, segment in by_id.items():
+        if not segment.routable or sid in component_of:
+            continue
+        component = set()
+        stack = [sid]
+        while stack:
+            current = stack.pop()
+            if current in component:
+                continue
+            component.add(current)
+            edge = by_id[current]
+            for vertex in (edge.start, edge.end):
+                neighbors = incident[vertex]
+                if len(neighbors) == 2:
+                    stack.extend(n for n in neighbors if n != current)
+        index = len(components)
+        components.append(component)
+        for member in component:
+            component_of[member] = index
+
     candidates = defaultdict(set)
-    for key, seed_ids in qualified.items():
-        for seed_id in seed_ids:
-            stack = [seed_id]
-            seen = set()
-            while stack:
-                sid = stack.pop()
-                if sid in seen:
-                    continue
-                seen.add(sid)
-                candidates[sid].add(key)
-                segment = by_id[sid]
-                for vertex in (segment.start, segment.end):
-                    neighbors = incident[vertex]
-                    if len(neighbors) == 2:
-                        stack.extend(n for n in neighbors if n != sid)
+    for key, seeds in grouped.items():
+        addresses_by_component = defaultdict(set)
+        for sid, address_ids in seeds.items():
+            addresses_by_component[component_of[sid]].update(address_ids)
+        for index, address_ids in addresses_by_component.items():
+            if len(address_ids) >= 2:
+                for sid in components[index]:
+                    candidates[sid].add(key)
     return [
         Assignment(sid, next(iter(keys))[0], next(iter(keys))[1], min_confidence)
         for sid, keys in sorted(candidates.items())
