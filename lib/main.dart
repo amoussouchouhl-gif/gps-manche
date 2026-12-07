@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_tts/flutter_tts.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
@@ -51,7 +52,74 @@ class _MapScreenState extends State<MapScreen> {
   bool _startingNavigation = false;
   int _offRouteFixes = 0;
   DateTime? _lastRecalculation;
+  final FlutterTts _tts = FlutterTts();
+  bool _voiceEnabled = true;
+  int _voiceStep = -1;
+  int _voiceStage = 0;
+  int _voiceEpoch = 0;
+  bool _voiceBusy = false;
+  bool _arrived = false;
   int _request = 0;
+
+  void _stopVoice() {
+    _voiceEpoch++;
+    _voiceStep = -1;
+    _voiceStage = 0;
+    unawaited(_silence());
+  }
+
+  Future<void> _silence() async {
+    try { await _tts.stop(); } catch (_) {}
+  }
+
+  Future<void> _speak(String text) async {
+    if (!_voiceEnabled || !_navigationMode || _voiceBusy || !mounted) return;
+    final epoch = _voiceEpoch;
+    _voiceBusy = true;
+    try {
+      if (await _tts.setLanguage('fr-FR') != 1) return;
+      await _tts.setSpeechRate(0.48);
+      await _tts.setVolume(1.0);
+      if (!mounted || epoch != _voiceEpoch || !_voiceEnabled || !_navigationMode) return;
+      await _tts.speak(text);
+    } catch (_) {
+      // Visual guidance remains available when the Android voice is unavailable.
+    } finally {
+      _voiceBusy = false;
+    }
+  }
+
+  void _announceGuidance() {
+    if (!_voiceEnabled || !_navigationMode || !_following || _routing ||
+        _voiceBusy || _maneuvers.isEmpty || _distanceToTurn == null) return;
+    final meters = _distanceToTurn!;
+    final step = _maneuvers[_nextManeuver];
+    final arrival = step['type'] == 'arrive';
+    if (_voiceStep != _nextManeuver) {
+      _voiceStep = _nextManeuver;
+      _voiceStage = 0;
+    }
+    if (arrival && meters <= 20 && !_arrived) {
+      _arrived = true;
+      _voiceStage = 3;
+      unawaited(_speak('Vous êtes arrivé à destination.'));
+      return;
+    }
+    if (arrival && _arrived) return;
+    final stage = meters <= 60 ? 2 : (meters <= 300 ? 1 : 0);
+    if (stage == 0 || stage <= _voiceStage) return;
+    _voiceStage = stage;
+    final instruction = arrival ? 'vous arriverez à destination' : step['text'] as String;
+    final rounded = (meters / 10).round() * 10;
+    final prefix = rounded <= 10 ? '' : 'Dans $rounded mètres, ';
+    unawaited(_speak('$prefix$instruction.'));
+  }
+
+  void _toggleVoice() {
+    setState(() => _voiceEnabled = !_voiceEnabled);
+    _stopVoice();
+    // Resume announcements on the next reliable GPS fix.
+  }
   List<Map<String, dynamic>> _suggestions = [];
 
   void _suggest(String query) {
@@ -86,6 +154,7 @@ class _MapScreenState extends State<MapScreen> {
     final coords = (feature['geometry'] as Map<String, dynamic>)['coordinates']
         as List<dynamic>;
     final point = LatLng((coords[1] as num).toDouble(), (coords[0] as num).toDouble());
+    _stopVoice();
     _timer?.cancel();
     ++_request;
     setState(() {
@@ -136,6 +205,7 @@ class _MapScreenState extends State<MapScreen> {
       final coords = geometry['coordinates'] as List<dynamic>;
       final point = LatLng((coords[1] as num).toDouble(), (coords[0] as num).toDouble());
       final props = match['properties'] as Map<String, dynamic>;
+      _stopVoice();
       setState(() {
         _selected = point;
         _route = [];
@@ -203,6 +273,7 @@ class _MapScreenState extends State<MapScreen> {
 
   Future<void> _toggleFollowing() async {
     if (_following) {
+      _stopVoice();
       await _positionSubscription?.cancel();
       _positionSubscription = null;
       if (mounted) setState(() {
@@ -236,12 +307,13 @@ class _MapScreenState extends State<MapScreen> {
         final point = LatLng(fix.latitude, fix.longitude);
         setState(() {
           _position = point;
-          _updateGuidance(point);
+          if (fix.accuracy <= 25) _updateGuidance(point);
           _message = 'Suivi GPS actif : précision ±${fix.accuracy.round()} m.';
         });
         if (_navigationMode && _route.isNotEmpty) {
           _moveNavigationCamera(point, fix);
           _checkOffRoute(point, fix);
+          if (fix.accuracy <= 25 && _offRouteFixes == 0) _announceGuidance();
         } else {
           _controller.move(point, _controller.camera.zoom < 15 ? 16 : _controller.camera.zoom);
         }
@@ -316,6 +388,7 @@ class _MapScreenState extends State<MapScreen> {
 
   Future<void> _toggleNavigationMode() async {
     if (_navigationMode) {
+      _stopVoice();
       setState(() => _navigationMode = false);
       _controller.rotate(0);
       return;
@@ -335,7 +408,7 @@ class _MapScreenState extends State<MapScreen> {
   String _instruction(Map<String, dynamic> maneuver) {
     final type = (maneuver['type'] ?? '').toString();
     final modifier = (maneuver['modifier'] ?? '').toString();
-    if (type == 'arrive') return 'Vous êtes arrivé à destination';
+    if (type == 'arrive') return 'Destination à venir';
     if (type == 'depart') return 'Prenez la route';
     if (type == 'roundabout' || type == 'rotary') {
       final exit = maneuver['exit'];
@@ -403,6 +476,10 @@ class _MapScreenState extends State<MapScreen> {
       _routing = true;
       if (recalculating) _message = 'Recalcul de l’itinéraire en cours…';
     });
+    if (recalculating) {
+      _stopVoice();
+      unawaited(_speak('Recalcul de l’itinéraire.'));
+    }
     try {
       final start = _position!;
       final end = _selected!;
@@ -437,11 +514,14 @@ class _MapScreenState extends State<MapScreen> {
           maneuvers.add({
             'point': LatLng((location[1] as num).toDouble(), (location[0] as num).toDouble()),
             'text': _instruction(maneuver),
+            'type': maneuver['type'],
           });
         }
       }
       final distanceKm = (route['distance'] as num).toDouble() / 1000;
       final minutes = ((route['duration'] as num).toDouble() / 60).round();
+      _stopVoice();
+      _arrived = false;
       setState(() {
         _route = points;
         _offRouteFixes = 0;
@@ -472,12 +552,16 @@ class _MapScreenState extends State<MapScreen> {
         _message = 'Itinéraire indisponible. Vérifiez la connexion et réessayez.';
       });
     } finally {
-      if (mounted) setState(() => _routing = false);
+      if (mounted) {
+        setState(() => _routing = false);
+        // Wait for a reliable GPS fix before giving an instruction.
+      }
     }
   }
 
   @override
   void dispose() {
+    _stopVoice();
     _timer?.cancel();
     _positionSubscription?.cancel();
     _search.dispose();
@@ -488,7 +572,11 @@ class _MapScreenState extends State<MapScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('GPS Manche')),
+      appBar: AppBar(title: const Text('GPS Manche'), actions: [
+        IconButton(onPressed: _toggleVoice,
+          icon: Icon(_voiceEnabled ? Icons.volume_up : Icons.volume_off),
+          tooltip: _voiceEnabled ? 'Couper le guidage vocal' : 'Activer le guidage vocal'),
+      ]),
       body: Column(children: [
         Padding(
           padding: const EdgeInsets.all(12),
@@ -558,7 +646,7 @@ class _MapScreenState extends State<MapScreen> {
               child: Padding(
                 padding: const EdgeInsets.all(12),
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(_maneuvers[_nextManeuver]['text'] as String,
+                  Text(_arrived ? 'Vous êtes arrivé à destination' : _maneuvers[_nextManeuver]['text'] as String,
                     style: Theme.of(context).textTheme.titleMedium),
                   if (_distanceToTurn != null)
                     Text('Dans ${_formatDistance(_distanceToTurn!)}'),
