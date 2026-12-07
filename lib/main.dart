@@ -170,7 +170,7 @@ class _MapScreenState extends State<MapScreen> {
     _timer = Timer(const Duration(milliseconds: 350), () async {
       try {
         final uri = Uri.https('data.geopf.fr', '/geocodage/search',
-            {'q': query.trim(), 'limit': '10'});
+            {'q': query.trim(), 'limit': '10', 'index': 'address', 'depcode': '50'});
         final response = await http.get(uri).timeout(const Duration(seconds: 8));
         if (response.statusCode != 200) return;
         final features = (jsonDecode(response.body) as Map<String, dynamic>)['features']
@@ -219,7 +219,7 @@ class _MapScreenState extends State<MapScreen> {
     setState(() => _busy = true);
     try {
       final uri = Uri.https('data.geopf.fr', '/geocodage/search',
-          {'q': query, 'limit': '5'});
+          {'q': query, 'limit': '5', 'index': 'address', 'depcode': '50'});
       final response = await http.get(uri).timeout(const Duration(seconds: 12));
       if (response.statusCode != 200) {
         throw Exception('Service de recherche indisponible');
@@ -950,7 +950,7 @@ class _MapScreenState extends State<MapScreen> {
         )),
         if (!_navigationMode && _banOverlayEnabled) const Padding(
           padding: EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-          child: Text('BAN : repères de voies au zoom 16+ · OSM inchangé',
+          child: Text('BAN : données en ligne au zoom 16+ · OSM inchangé',
             style: TextStyle(fontSize: 11), textAlign: TextAlign.center),
         ),
         if (_navigationMode) _navigationFooter(),

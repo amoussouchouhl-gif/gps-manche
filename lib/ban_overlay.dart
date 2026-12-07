@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -5,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:http/http.dart' as http;
+import 'ban_live_feed.dart';
 
 /// Independent BAN name anchors and explicitly approved road segments.
 /// Neither layer modifies OSM data or replaces the routing graph.
@@ -16,8 +19,117 @@ class BanOverlayLayer extends StatefulWidget {
   State<BanOverlayLayer> createState() => _BanOverlayLayerState();
 }
 
-class _BanOverlayLayerState extends State<BanOverlayLayer> {
+class _BanOverlayLayerState extends State<BanOverlayLayer> with WidgetsBindingObserver {
   late final Future<_OverlayData> _data = _load();
+  final _client = http.Client();
+  final _cache = <String, _LiveTile>{};
+  Timer? _debounce, _periodic;
+  String _wanted = '', _loaded = '', _failed = '';
+  List<_BanAnchor> _live = [];
+  int _generation = 0;
+  bool _foreground = true, _fetching = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _periodic = Timer.periodic(const Duration(minutes: 2), (_) {
+      if (_foreground && widget.enabled && _wanted.isNotEmpty && !_fetching) {
+        unawaited(_refresh(_wanted));
+      }
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+    if (!_foreground) {
+      _debounce?.cancel();
+      _generation++;
+      _fetching = false;
+    } else if (widget.enabled && _wanted.isNotEmpty) {
+      _cache.clear();
+      unawaited(_refresh(_wanted));
+    }
+  }
+
+  void _schedule(String key) {
+    if (key == _wanted) return;
+    _wanted = key;
+    _generation++;
+    _fetching = false;
+    _debounce?.cancel();
+    if (key.isEmpty || !_foreground) return;
+    _debounce = Timer(const Duration(milliseconds: 450), () {
+      if (mounted && widget.enabled && _foreground && key == _wanted) {
+        unawaited(_refresh(key));
+      }
+    });
+  }
+
+  Future<void> _refresh(String key) async {
+    final generation = ++_generation;
+    _fetching = true;
+    try {
+      final now = DateTime.now();
+      final keys = key.split(',');
+      final batches = <List<BanLiveAddress>>[];
+      // Bound parallelism; visible tiles only, never a whole-department crawl.
+      for (var i = 0; i < keys.length; i += 4) {
+        if (!mounted || generation != _generation || !_foreground) return;
+        batches.addAll(await Future.wait(keys.skip(i).take(4).map((tile) async {
+          final cached = _cache[tile];
+          if (cached != null && now.difference(cached.at) < const Duration(seconds: 90)) {
+            return cached.addresses;
+          }
+          final addresses = await fetchBanTile(_client, tile);
+          if (mounted && generation == _generation) {
+            _cache[tile] = _LiveTile(DateTime.now(), addresses);
+            if (_cache.length > 48) _cache.remove(_cache.keys.first);
+          }
+          return addresses;
+        })));
+      }
+      final groups = <String, Map<String, BanLiveAddress>>{};
+      for (final address in batches.expand((batch) => batch)) {
+        final lat = (address.point.latitude / .004).floor();
+        final lon = (address.point.longitude / .004).floor();
+        final key = '${address.commune}|${address.street}';
+        (groups['$key|$lat|$lon'] ??= {})[address.id] = address;
+      }
+      final anchors = <_BanAnchor>[];
+      for (final group in groups.values) {
+        if (group.length < 2) continue;
+        final addresses = group.values.toList();
+        final lat = addresses.map((a) => a.point.latitude).reduce((a,b) => a+b) / addresses.length;
+        final lon = addresses.map((a) => a.point.longitude).reduce((a,b) => a+b) / addresses.length;
+        final center = LatLng(lat, lon);
+        addresses.sort((a,b) => _square(a.point, center).compareTo(_square(b.point, center)));
+        final a = addresses.first;
+        anchors.add(_BanAnchor(a.point, a.street, a.town, '${a.commune}|${a.street}'));
+      }
+      if (!mounted || generation != _generation || key != _wanted) return;
+      setState(() {
+        _live = anchors;
+        _loaded = key;
+        _failed = '';
+        _fetching = false;
+      });
+    } catch (_) {
+      if (!mounted || generation != _generation || key != _wanted) return;
+      setState(() { _failed = key; _fetching = false; });
+    }
+  }
+
+  @override
+  void dispose() {
+    _generation++;
+    _debounce?.cancel();
+    _periodic?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _client.close();
+    super.dispose();
+  }
 
   Future<_OverlayData> _load() async {
     final data = jsonDecode(await rootBundle.loadString('assets/ban_manche.json')) as Map<String, dynamic>;
@@ -54,9 +166,20 @@ class _BanOverlayLayerState extends State<BanOverlayLayer> {
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.enabled) return const SizedBox.shrink();
+    if (!widget.enabled) {
+      _schedule('');
+      return const SizedBox.shrink();
+    }
     final camera = MapCamera.of(context);
-    if (camera.zoom < 15.5) return const SizedBox.shrink();
+    if (camera.zoom < 15.5) {
+      _schedule('');
+      return const SizedBox.shrink();
+    }
+    final bounds = camera.visibleBounds;
+    final keys = banTiles(bounds.southWest.latitude, bounds.southWest.longitude,
+        bounds.northEast.latitude, bounds.northEast.longitude);
+    final key = keys.join(',');
+    _schedule(key);
     return FutureBuilder<_OverlayData>(
       future: _data,
       builder: (context, snapshot) {
@@ -68,9 +191,11 @@ class _BanOverlayLayerState extends State<BanOverlayLayer> {
         }
         if (!snapshot.hasData) return const SizedBox.shrink();
         final data = snapshot.data!;
-        final bounds = camera.visibleBounds;
         final center = camera.center;
-        final visible = data.anchors.where((entry) => bounds.contains(entry.point)).toList()
+        final isLive = key.isNotEmpty && _loaded == key;
+        final isFailed = key.isNotEmpty && _failed == key;
+        final source = isLive ? _live : data.anchors;
+        final visible = source.where((entry) => bounds.contains(entry.point)).toList()
           ..sort((a, b) => _square(a.point, center).compareTo(_square(b.point, center)));
         final segments = data.approved.where((entry) =>
             entry.points.any(bounds.contains)).toList();
@@ -104,6 +229,15 @@ class _BanOverlayLayerState extends State<BanOverlayLayer> {
                 Polyline(points: segment.points, strokeWidth: 4, color: const Color(0xff118477)),
             ]),
           MarkerLayer(markers: markers),
+          if (key.isNotEmpty) Align(alignment: Alignment.topLeft, child: Padding(
+            padding: const EdgeInsets.all(6),
+            child: Material(color: Colors.white, child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
+              child: Text(isFailed ? (isLive ? 'BAN : dernière réception' : 'BAN : secours hors ligne') :
+                (isLive ? 'BAN en ligne' : 'BAN : actualisation…'),
+                style: const TextStyle(fontSize: 10, color: Colors.black87)),
+            )),
+          )),
         ]));
       },
     );
@@ -183,4 +317,10 @@ class _ApprovedSegment {
     if (points.length < 2) return null;
     return _ApprovedSegment(row['segment_osm_id'] as String, row['nom_affiche'] as String, points);
   }
+}
+
+class _LiveTile {
+  final DateTime at;
+  final List<BanLiveAddress> addresses;
+  const _LiveTile(this.at, this.addresses);
 }
