@@ -36,6 +36,10 @@ class _MapScreenState extends State<MapScreen> {
   LatLng? _selected;
   LatLng? _position;
   List<LatLng> _route = [];
+  List<Map<String, dynamic>> _maneuvers = [];
+  int _nextManeuver = 0;
+  double? _distanceToTurn;
+  double? _remainingMeters;
   bool _routing = false;
   String _message = 'Recherchez une adresse dans la Manche.';
   bool _busy = false;
@@ -83,6 +87,9 @@ class _MapScreenState extends State<MapScreen> {
       _search.text = (p['label'] ?? '').toString();
       _selected = point;
       _route = [];
+      _maneuvers = [];
+      _distanceToTurn = null;
+      _remainingMeters = null;
       _suggestions = [];
       _message = _search.text;
     });
@@ -126,6 +133,9 @@ class _MapScreenState extends State<MapScreen> {
       setState(() {
         _selected = point;
         _route = [];
+        _maneuvers = [];
+        _distanceToTurn = null;
+        _remainingMeters = null;
         _message = (props['label'] ?? 'Adresse trouvée').toString();
       });
       _controller.move(point, 16);
@@ -176,6 +186,7 @@ class _MapScreenState extends State<MapScreen> {
         _position = point;
         _message = 'Position GPS : précision estimée ±${p.accuracy.round()} m.';
       });
+      _updateGuidance(point);
       _controller.move(point, 15);
     } catch (_) {
       setState(() => _message = 'Impossible de lire la position GPS.');
@@ -218,6 +229,7 @@ class _MapScreenState extends State<MapScreen> {
         final point = LatLng(fix.latitude, fix.longitude);
         setState(() {
           _position = point;
+          _updateGuidance(point);
           _message = 'Suivi GPS actif : précision ±${fix.accuracy.round()} m.';
         });
         _controller.move(point, _controller.camera.zoom < 15 ? 16 : _controller.camera.zoom);
@@ -236,6 +248,56 @@ class _MapScreenState extends State<MapScreen> {
     } catch (_) {
       if (mounted) setState(() => _message = 'Impossible de démarrer le suivi GPS.');
     }
+  }
+
+  String _instruction(Map<String, dynamic> maneuver) {
+    final type = (maneuver['type'] ?? '').toString();
+    final modifier = (maneuver['modifier'] ?? '').toString();
+    if (type == 'arrive') return 'Vous êtes arrivé à destination';
+    if (type == 'depart') return 'Prenez la route';
+    if (type == 'roundabout' || type == 'rotary') {
+      final exit = maneuver['exit'];
+      return exit == null ? 'Entrez dans le rond-point' : 'Au rond-point, prenez la sortie $exit';
+    }
+    if (modifier.contains('left')) return 'Tournez à gauche';
+    if (modifier.contains('right')) return 'Tournez à droite';
+    if (modifier == 'uturn') return 'Faites demi-tour';
+    if (type == 'continue' || type == 'new name') return 'Continuez tout droit';
+    if (type == 'merge') return 'Insérez-vous sur la voie';
+    if (type == 'fork') return 'Suivez la bifurcation';
+    return 'Continuez sur la route';
+  }
+
+  String _formatDistance(double meters) => meters >= 1000
+      ? '${(meters / 1000).toStringAsFixed(1)} km'
+      : '${(meters / 10).round() * 10} m';
+
+  void _updateGuidance(LatLng point) {
+    if (_maneuvers.isEmpty || _route.isEmpty) return;
+    const distance = Distance();
+    // Find the nearest point of the displayed route to estimate remaining distance.
+    var nearest = 0;
+    var best = double.infinity;
+    for (var i = 0; i < _route.length; i++) {
+      final d = distance.as(LengthUnit.Meter, point, _route[i]);
+      if (d < best) {
+        best = d;
+        nearest = i;
+      }
+    }
+    var remaining = distance.as(LengthUnit.Meter, point, _route[nearest]);
+    for (var i = nearest; i < _route.length - 1; i++) {
+      remaining += distance.as(LengthUnit.Meter, _route[i], _route[i + 1]);
+    }
+    _remainingMeters = remaining;
+    // Advance only after reaching a maneuver, never skip based on an inaccurate fix.
+    while (_nextManeuver < _maneuvers.length - 1) {
+      final location = _maneuvers[_nextManeuver]['point'] as LatLng;
+      if (distance.as(LengthUnit.Meter, point, location) > 35) break;
+      _nextManeuver++;
+    }
+    _distanceToTurn = distance.as(
+      LengthUnit.Meter, point, _maneuvers[_nextManeuver]['point'] as LatLng);
   }
 
   Future<void> _calculateRoute() async {
@@ -257,7 +319,7 @@ class _MapScreenState extends State<MapScreen> {
           '${start.longitude},${start.latitude};${end.longitude},${end.latitude}';
       final uri = Uri.https('router.project-osrm.org',
           '/route/v1/driving/$coordinates',
-          {'overview': 'full', 'geometries': 'geojson', 'steps': 'false'});
+          {'overview': 'full', 'geometries': 'geojson', 'steps': 'true'});
       final response = await http.get(uri).timeout(const Duration(seconds: 20));
       if (response.statusCode != 200) throw Exception('HTTP');
       final payload = jsonDecode(response.body) as Map<String, dynamic>;
@@ -271,11 +333,31 @@ class _MapScreenState extends State<MapScreen> {
         return LatLng((xy[1] as num).toDouble(), (xy[0] as num).toDouble());
       }).toList();
       if (!mounted || points.isEmpty) return;
+      final legs = route['legs'] as List<dynamic>? ?? [];
+      final maneuvers = <Map<String, dynamic>>[];
+      for (final leg in legs) {
+        final steps = (leg as Map<String, dynamic>)['steps'] as List<dynamic>? ?? [];
+        for (final raw in steps) {
+          final step = raw as Map<String, dynamic>;
+          final maneuver = step['maneuver'] as Map<String, dynamic>? ?? {};
+          final location = maneuver['location'] as List<dynamic>?;
+          if (location == null || location.length < 2) continue;
+          maneuvers.add({
+            'point': LatLng((location[1] as num).toDouble(), (location[0] as num).toDouble()),
+            'text': _instruction(maneuver),
+          });
+        }
+      }
       final distanceKm = (route['distance'] as num).toDouble() / 1000;
       final minutes = ((route['duration'] as num).toDouble() / 60).round();
       setState(() {
         _route = points;
-        _message = 'Trajet estimé : ${distanceKm.toStringAsFixed(1)} km, environ $minutes min. Sans guidage.';
+        _maneuvers = maneuvers;
+        _nextManeuver = maneuvers.length > 1 ? 1 : 0;
+        _remainingMeters = (route['distance'] as num).toDouble();
+        _distanceToTurn = null;
+        _updateGuidance(start);
+        _message = 'Trajet : ${distanceKm.toStringAsFixed(1)} km, environ $minutes min. Indications visuelles actives.';
       });
       _controller.fitCamera(CameraFit.coordinates(
         coordinates: points,
@@ -284,6 +366,9 @@ class _MapScreenState extends State<MapScreen> {
     } catch (_) {
       if (mounted) setState(() {
         _route = [];
+        _maneuvers = [];
+        _distanceToTurn = null;
+        _remainingMeters = null;
         _message = 'Itinéraire indisponible. Vérifiez la connexion et réessayez.';
       });
     } finally {
@@ -347,6 +432,23 @@ class _MapScreenState extends State<MapScreen> {
             label: Text(_following ? 'Arrêter le suivi GPS' : 'Suivre ma position'),
           ),
         ),
+        if (_maneuvers.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(_maneuvers[_nextManeuver]['text'] as String,
+                    style: Theme.of(context).textTheme.titleMedium),
+                  if (_distanceToTurn != null)
+                    Text('Dans ${_formatDistance(_distanceToTurn!)}'),
+                  if (_remainingMeters != null)
+                    Text('Distance restante estimée : ${_formatDistance(_remainingMeters!)}'),
+                ]),
+              ),
+            ),
+          ),
         if (_suggestions.isNotEmpty)
           ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 210),
