@@ -41,6 +41,10 @@ class _MapScreenState extends State<MapScreen> {
   int _nextManeuver = 0;
   double? _distanceToTurn;
   double? _remainingMeters;
+  double? _speedKmh;
+  Timer? _speedTimeout;
+  double? _routeLengthMeters;
+  double? _routeDurationSeconds;
   bool _routing = false;
   String _message = 'Recherchez une adresse dans la Manche.';
   bool _busy = false;
@@ -328,7 +332,13 @@ class _MapScreenState extends State<MapScreen> {
       ).listen((fix) {
         if (!mounted || !_following || fix.accuracy > 100) return;
         final point = LatLng(fix.latitude, fix.longitude);
+        _speedTimeout?.cancel();
+        _speedTimeout = Timer(const Duration(seconds: 10), () {
+          if (mounted) setState(() => _speedKmh = null);
+        });
         setState(() {
+          _speedKmh = fix.accuracy <= 25 && fix.speed.isFinite && fix.speed >= 0
+              ? fix.speed * 3.6 : null;
           _position = point;
           if (fix.accuracy <= 25) _updateGuidance(point);
           _message = 'Suivi GPS actif : précision ±${fix.accuracy.round()} m.';
@@ -541,6 +551,7 @@ class _MapScreenState extends State<MapScreen> {
             'point': LatLng((location[1] as num).toDouble(), (location[0] as num).toDouble()),
             'text': _instruction(maneuver),
             'type': maneuver['type'],
+            'modifier': maneuver['modifier'],
           });
         }
       }
@@ -556,7 +567,9 @@ class _MapScreenState extends State<MapScreen> {
         _navigationMode = true;
         _maneuvers = maneuvers;
         _nextManeuver = maneuvers.length > 1 ? 1 : 0;
-        _remainingMeters = (route['distance'] as num).toDouble();
+        _routeLengthMeters = (route['distance'] as num).toDouble();
+        _routeDurationSeconds = (route['duration'] as num).toDouble();
+        _remainingMeters = _routeLengthMeters;
         _distanceToTurn = null;
         _updateGuidance(_position ?? start);
         _message = 'Navigation activée : ${distanceKm.toStringAsFixed(1)} km, environ $minutes min.';
@@ -592,22 +605,103 @@ class _MapScreenState extends State<MapScreen> {
   void dispose() {
     _stopVoice();
     _timer?.cancel();
+    _speedTimeout?.cancel();
     _positionSubscription?.cancel();
     _search.dispose();
     _controller.dispose();
     super.dispose();
   }
 
+  IconData _maneuverIcon() {
+    if (_arrived) return Icons.flag;
+    if (_maneuvers.isEmpty) return Icons.navigation;
+    final step = _maneuvers[_nextManeuver];
+    final type = step['type']?.toString() ?? '';
+    final modifier = step['modifier']?.toString() ?? '';
+    if (type == 'arrive') return Icons.flag_outlined;
+    if (type == 'roundabout' || type == 'rotary') return Icons.roundabout_right;
+    if (modifier == 'uturn') return Icons.u_turn_left;
+    if (modifier.contains('left')) return Icons.turn_left;
+    if (modifier.contains('right')) return Icons.turn_right;
+    return Icons.straight;
+  }
+
+  int? get _etaMinutes {
+    final length = _routeLengthMeters;
+    final duration = _routeDurationSeconds;
+    final remaining = _remainingMeters;
+    if (_arrived) return 0;
+    if (length == null || duration == null || remaining == null || length <= 0) return null;
+    return (duration * (remaining / length).clamp(0.0, 1.0) / 60).ceil();
+  }
+
+  String _arrivalTime(int? minutes) {
+    if (minutes == null) return '—';
+    final time = DateTime.now().add(Duration(minutes: minutes));
+    return '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}';
+  }
+
+  Widget _navigationBanner() {
+    final instruction = _arrived ? 'Vous êtes arrivé à destination' :
+        (_maneuvers.isEmpty ? 'Suivez l’itinéraire' : _maneuvers[_nextManeuver]['text'] as String);
+    return Container(
+      color: const Color(0xff174a65),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      child: Row(children: [
+        Icon(_maneuverIcon(), size: 56, color: Colors.white),
+        const SizedBox(width: 12),
+        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(_arrived ? 'ARRIVÉE' : (_routing ? 'RECALCUL EN COURS' :
+              (_distanceToTurn == null ? 'NAVIGATION ACTIVE' : _formatDistance(_distanceToTurn!))),
+              style: const TextStyle(color: Colors.white, fontSize: 24, fontWeight: FontWeight.bold)),
+          Text(instruction, maxLines: 2, overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.white, fontSize: 17)),
+        ])),
+      ]),
+    );
+  }
+
+  Widget _tripMetric(String label, String value) => Expanded(child: Column(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Text(value, maxLines: 1, style: const TextStyle(fontSize: 19, fontWeight: FontWeight.bold)),
+      Text(label, style: const TextStyle(fontSize: 11)),
+    ],
+  ));
+
+  Widget _navigationFooter() {
+    final minutes = _etaMinutes;
+    return SafeArea(top: false, child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Row(children: [
+          _tripMetric('Vitesse GPS', !_following || _speedKmh == null ? '—' : '${_speedKmh!.round()} km/h'),
+          _tripMetric('Restant', _arrived ? '0 m' : (_remainingMeters == null ? '—' : _formatDistance(_remainingMeters!))),
+          _tripMetric('Durée estimée', minutes == null ? '—' : '$minutes min'),
+          _tripMetric('Arrivée estimée', _arrivalTime(minutes)),
+        ]),
+        if (!_following)
+          TextButton.icon(onPressed: _toggleFollowing, icon: const Icon(Icons.gps_fixed),
+            label: const Text('Reprendre le suivi GPS')),
+        if (_routing || !_following)
+          Text(_message, maxLines: 1, overflow: TextOverflow.ellipsis),
+      ]),
+    ));
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('GPS Manche'), actions: [
+      appBar: AppBar(title: Text(_navigationMode ? 'Navigation' : 'GPS Manche'), actions: [
+        if (_navigationMode)
+          IconButton(onPressed: _toggleNavigationMode, icon: const Icon(Icons.close), tooltip: 'Quitter la navigation'),
         IconButton(onPressed: _toggleVoice,
           icon: Icon(_voiceEnabled ? Icons.volume_up : Icons.volume_off),
           tooltip: _voiceEnabled ? 'Couper le guidage vocal' : 'Activer le guidage vocal'),
       ]),
       body: Column(children: [
-        Padding(
+        if (_navigationMode) _navigationBanner(),
+        if (!_navigationMode) Padding(
           padding: const EdgeInsets.all(12),
           child: Row(children: [
             Expanded(child: TextField(
@@ -632,7 +726,7 @@ class _MapScreenState extends State<MapScreen> {
             ),
           ]),
         ),
-        if (_selected != null)
+        if (!_navigationMode && _selected != null)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12),
             child: FilledButton.icon(
@@ -641,7 +735,7 @@ class _MapScreenState extends State<MapScreen> {
               label: Text(_startingNavigation ? 'Recherche GPS…' : (_routing ? (_navigationMode ? 'Recalcul du trajet…' : 'Calcul du trajet…') : 'Y aller')),
             ),
           ),
-        Padding(
+        if (!_navigationMode) Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
           child: OutlinedButton.icon(
             onPressed: _toggleFollowing,
@@ -649,7 +743,7 @@ class _MapScreenState extends State<MapScreen> {
             label: Text(_following ? 'Arrêter le suivi GPS' : 'Suivre ma position'),
           ),
         ),
-        if (_route.isNotEmpty)
+        if (!_navigationMode && _route.isNotEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12),
             child: OutlinedButton.icon(
@@ -658,17 +752,7 @@ class _MapScreenState extends State<MapScreen> {
               label: Text(_navigationMode ? 'Navigation ACTIVE · Quitter' : 'Démarrer la navigation'),
             ),
           ),
-        if (_navigationMode)
-          const Padding(
-            padding: EdgeInsets.symmetric(horizontal: 12, vertical: 3),
-            child: Row(children: [
-              Icon(Icons.navigation, color: Colors.green),
-              SizedBox(width: 8),
-              Expanded(child: Text('MODE NAVIGATION ACTIF',
-                style: TextStyle(fontWeight: FontWeight.bold, color: Colors.green))),
-            ]),
-          ),
-        if (_maneuvers.isNotEmpty)
+        if (!_navigationMode && _maneuvers.isNotEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             child: Card(
@@ -685,7 +769,7 @@ class _MapScreenState extends State<MapScreen> {
               ),
             ),
           ),
-        if (_suggestions.isNotEmpty)
+        if (!_navigationMode && _suggestions.isNotEmpty)
           ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 210),
             child: ListView.builder(
@@ -733,7 +817,8 @@ class _MapScreenState extends State<MapScreen> {
             ),
           ],
         )),
-        Padding(
+        if (_navigationMode) _navigationFooter(),
+        if (!_navigationMode) Padding(
           padding: const EdgeInsets.all(12),
           child: Text(_message, maxLines: 2, overflow: TextOverflow.ellipsis),
         ),
