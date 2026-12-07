@@ -59,6 +59,8 @@ class _MapScreenState extends State<MapScreen> {
   int _voiceEpoch = 0;
   bool _voiceBusy = false;
   bool _arrived = false;
+  bool _departurePending = false;
+  bool _arrivalPending = false;
   int _request = 0;
 
   void _stopVoice() {
@@ -81,17 +83,31 @@ class _MapScreenState extends State<MapScreen> {
       await _tts.setSpeechRate(0.48);
       await _tts.setVolume(1.0);
       if (!mounted || epoch != _voiceEpoch || !_voiceEnabled || !_navigationMode) return;
+      await _tts.awaitSpeakCompletion(true);
+      if (!mounted || epoch != _voiceEpoch || !_voiceEnabled || !_navigationMode) return;
       await _tts.speak(text);
     } catch (_) {
       // Visual guidance remains available when the Android voice is unavailable.
     } finally {
       _voiceBusy = false;
+      if (mounted) _announceTripEvents();
+    }
+  }
+
+  void _announceTripEvents() {
+    if (!mounted || !_navigationMode || !_following || !_voiceEnabled || _voiceBusy) return;
+    if (_departurePending) {
+      _departurePending = false;
+      unawaited(_speak('C’est parti !'));
+    } else if (_arrivalPending) {
+      _arrivalPending = false;
+      unawaited(_speak('Vous êtes arrivé à destination.'));
     }
   }
 
   void _announceGuidance() {
-    if (!_voiceEnabled || !_navigationMode || !_following || _routing ||
-        _voiceBusy || _maneuvers.isEmpty || _distanceToTurn == null) return;
+    if (!_navigationMode || !_following || _routing ||
+        _maneuvers.isEmpty || _distanceToTurn == null) return;
     final meters = _distanceToTurn!;
     final step = _maneuvers[_nextManeuver];
     final arrival = step['type'] == 'arrive';
@@ -99,13 +115,14 @@ class _MapScreenState extends State<MapScreen> {
       _voiceStep = _nextManeuver;
       _voiceStage = 0;
     }
-    if (arrival && meters <= 20 && !_arrived) {
-      _arrived = true;
+    if (arrival && meters <= 20 && (_remainingMeters ?? double.infinity) <= 40 && !_arrived) {
+      setState(() => _arrived = true);
       _voiceStage = 3;
-      unawaited(_speak('Vous êtes arrivé à destination.'));
+      _arrivalPending = _voiceEnabled;
+      _announceTripEvents();
       return;
     }
-    if (arrival && _arrived) return;
+    if (_arrived || !_voiceEnabled || _voiceBusy || _departurePending) return;
     final stage = meters <= 60 ? 2 : (meters <= 300 ? 1 : 0);
     if (stage == 0 || stage <= _voiceStage) return;
     _voiceStage = stage;
@@ -117,6 +134,8 @@ class _MapScreenState extends State<MapScreen> {
 
   void _toggleVoice() {
     setState(() => _voiceEnabled = !_voiceEnabled);
+    _departurePending = false;
+    _arrivalPending = false;
     _stopVoice();
     // Resume announcements on the next reliable GPS fix.
   }
@@ -154,6 +173,8 @@ class _MapScreenState extends State<MapScreen> {
     final coords = (feature['geometry'] as Map<String, dynamic>)['coordinates']
         as List<dynamic>;
     final point = LatLng((coords[1] as num).toDouble(), (coords[0] as num).toDouble());
+    _departurePending = false;
+    _arrivalPending = false;
     _stopVoice();
     _timer?.cancel();
     ++_request;
@@ -205,6 +226,8 @@ class _MapScreenState extends State<MapScreen> {
       final coords = geometry['coordinates'] as List<dynamic>;
       final point = LatLng((coords[1] as num).toDouble(), (coords[0] as num).toDouble());
       final props = match['properties'] as Map<String, dynamic>;
+      _departurePending = false;
+      _arrivalPending = false;
       _stopVoice();
       setState(() {
         _selected = point;
@@ -313,6 +336,7 @@ class _MapScreenState extends State<MapScreen> {
         if (_navigationMode && _route.isNotEmpty) {
           _moveNavigationCamera(point, fix);
           _checkOffRoute(point, fix);
+          _announceTripEvents();
           if (fix.accuracy <= 25 && _offRouteFixes == 0) _announceGuidance();
         } else {
           _controller.move(point, _controller.camera.zoom < 15 ? 16 : _controller.camera.zoom);
@@ -335,7 +359,7 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   void _checkOffRoute(LatLng point, Position fix) {
-    if (_routing || _startingNavigation || _route.length < 2 ||
+    if (_arrived || _routing || _startingNavigation || _route.length < 2 ||
         fix.accuracy > 25 || !_navigationMode) {
       _offRouteFixes = 0;
       return;
@@ -389,6 +413,8 @@ class _MapScreenState extends State<MapScreen> {
   Future<void> _toggleNavigationMode() async {
     if (_navigationMode) {
       _stopVoice();
+      _departurePending = false;
+      _arrivalPending = false;
       setState(() => _navigationMode = false);
       _controller.rotate(0);
       return;
@@ -522,6 +548,8 @@ class _MapScreenState extends State<MapScreen> {
       final minutes = ((route['duration'] as num).toDouble() / 60).round();
       _stopVoice();
       _arrived = false;
+      _arrivalPending = false;
+      _departurePending = !recalculating && _voiceEnabled;
       setState(() {
         _route = points;
         _offRouteFixes = 0;
@@ -538,6 +566,7 @@ class _MapScreenState extends State<MapScreen> {
       if (!_following) {
         await _toggleFollowing();
       }
+      _announceTripEvents();
     } catch (_) {
       if (mounted) setState(() {
         if (recalculating) {
