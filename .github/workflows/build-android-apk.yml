@@ -26,6 +26,7 @@ jobs:
           p = Path('android/app/src/main/AndroidManifest.xml')
           s = p.read_text()
           s = s.replace('<application', '<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>\n    <application', 1)
+          s = s.replace('</queries>', '<intent><action android:name="android.intent.action.TTS_SERVICE" /></intent></queries>', 1) if '</queries>' in s else s.replace('</manifest>', '<queries><intent><action android:name="android.intent.action.TTS_SERVICE" /></intent></queries></manifest>', 1)
           p.write_text(s)
           PY
       - run: flutter pub get
