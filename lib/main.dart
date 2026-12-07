@@ -118,7 +118,7 @@ class _MapScreenState extends State<MapScreen> {
   void _toggleVoice() {
     setState(() => _voiceEnabled = !_voiceEnabled);
     _stopVoice();
-    if (_voiceEnabled) _announceGuidance();
+    // Resume announcements on the next reliable GPS fix.
   }
   List<Map<String, dynamic>> _suggestions = [];
 
@@ -554,7 +554,7 @@ class _MapScreenState extends State<MapScreen> {
     } finally {
       if (mounted) {
         setState(() => _routing = false);
-        _announceGuidance();
+        // Wait for a reliable GPS fix before giving an instruction.
       }
     }
   }
