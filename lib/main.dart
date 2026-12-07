@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_tts/flutter_tts.dart';
@@ -36,6 +37,14 @@ class _MapScreenState extends State<MapScreen> {
   final TextEditingController _search = TextEditingController();
   LatLng? _selected;
   LatLng? _position;
+  LatLng? _matchedPosition;
+  List<double> _routeChainage = [];
+  double _progress = 0;
+  DateTime? _lastMatchAt;
+  DateTime? _offRouteSince;
+  bool _guidanceReliable = false;
+  _RouteMatch? _lastProjection;
+  double? _rawDistanceToEnd;
   List<LatLng> _route = [];
   List<Map<String, dynamic>> _maneuvers = [];
   int _nextManeuver = 0;
@@ -110,7 +119,7 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   void _announceGuidance() {
-    if (!_navigationMode || !_following || _routing ||
+    if (!_navigationMode || !_following || _routing || !_guidanceReliable ||
         _maneuvers.isEmpty || _distanceToTurn == null) return;
     final meters = _distanceToTurn!;
     final step = _maneuvers[_nextManeuver];
@@ -119,7 +128,7 @@ class _MapScreenState extends State<MapScreen> {
       _voiceStep = _nextManeuver;
       _voiceStage = 0;
     }
-    if (arrival && meters <= 20 && (_remainingMeters ?? double.infinity) <= 40 && !_arrived) {
+    if (arrival && meters <= 20 && (_rawDistanceToEnd ?? double.infinity) <= 25 && !_arrived) {
       setState(() => _arrived = true);
       _voiceStage = 3;
       _arrivalPending = _voiceEnabled;
@@ -127,7 +136,11 @@ class _MapScreenState extends State<MapScreen> {
       return;
     }
     if (_arrived || !_voiceEnabled || _voiceBusy || _departurePending) return;
-    final stage = meters <= 60 ? 2 : (meters <= 300 ? 1 : 0);
+    // Give earlier notice at higher speeds, using distances along the route.
+    final speed = (_speedKmh ?? 0) / 3.6;
+    final near = (speed * 4).clamp(45.0, 150.0);
+    final advance = (speed * 14).clamp(200.0, 500.0);
+    final stage = meters <= near ? 2 : (meters <= advance ? 1 : 0);
     if (stage == 0 || stage <= _voiceStage) return;
     _voiceStage = stage;
     final instruction = arrival ? 'vous arriverez à destination' : step['text'] as String;
@@ -290,7 +303,6 @@ class _MapScreenState extends State<MapScreen> {
         _position = point;
         _message = 'Position GPS : précision estimée ±${p.accuracy.round()} m.';
       });
-      _updateGuidance(point);
       _controller.move(point, 15);
     } catch (_) {
       setState(() => _message = 'Impossible de lire la position GPS.');
@@ -304,6 +316,8 @@ class _MapScreenState extends State<MapScreen> {
       await _positionSubscription?.cancel();
       _positionSubscription = null;
       if (mounted) setState(() {
+        _guidanceReliable = false;
+        _matchedPosition = null;
         _following = false;
         _message = 'Suivi GPS arrêté.';
       });
@@ -327,33 +341,42 @@ class _MapScreenState extends State<MapScreen> {
       _positionSubscription = Geolocator.getPositionStream(
         locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.bestForNavigation,
-          distanceFilter: 5,
+          distanceFilter: 2,
         ),
       ).listen((fix) {
-        if (!mounted || !_following || fix.accuracy > 100) return;
+        if (!mounted || !_following || !fix.accuracy.isFinite || fix.accuracy <= 0) return;
+        if (fix.accuracy > 100) {
+          setState(() { _guidanceReliable = false; _matchedPosition = null; _speedKmh = null; });
+          _offRouteFixes = 0;
+          _offRouteSince = null;
+          return;
+        }
         final point = LatLng(fix.latitude, fix.longitude);
         _speedTimeout?.cancel();
         _speedTimeout = Timer(const Duration(seconds: 10), () {
-          if (mounted) setState(() => _speedKmh = null);
+          if (mounted) setState(() { _speedKmh = null; _guidanceReliable = false; });
         });
         setState(() {
           _speedKmh = fix.accuracy <= 25 && fix.speed.isFinite && fix.speed >= 0
               ? fix.speed * 3.6 : null;
           _position = point;
-          if (fix.accuracy <= 25) _updateGuidance(point);
+          if (_navigationMode && !_arrived) _updateGuidance(point, fix);
+          else { _matchedPosition = null; _guidanceReliable = false; }
           _message = 'Suivi GPS actif : précision ±${fix.accuracy.round()} m.';
         });
         if (_navigationMode && _route.isNotEmpty) {
-          _moveNavigationCamera(point, fix);
-          _checkOffRoute(point, fix);
+          _moveNavigationCamera(_matchedPosition ?? point, fix);
+          _checkOffRoute(fix);
           _announceTripEvents();
-          if (fix.accuracy <= 25 && _offRouteFixes == 0) _announceGuidance();
+          if (_guidanceReliable) _announceGuidance();
         } else {
           _controller.move(point, _controller.camera.zoom < 15 ? 16 : _controller.camera.zoom);
         }
       }, onError: (Object error) {
         if (mounted) setState(() {
           _following = false;
+          _guidanceReliable = false;
+          _matchedPosition = null;
           _message = 'Suivi GPS interrompu. Réessayez.';
         });
         _positionSubscription?.cancel();
@@ -368,43 +391,30 @@ class _MapScreenState extends State<MapScreen> {
     }
   }
 
-  void _checkOffRoute(LatLng point, Position fix) {
+  void _checkOffRoute(Position fix) {
     if (_arrived || _routing || _startingNavigation || _route.length < 2 ||
         fix.accuracy > 25 || !_navigationMode) {
       _offRouteFixes = 0;
+      _offRouteSince = null;
       return;
     }
-    // Local metric projection onto each route segment, not just its vertices.
-    const distance = Distance();
-    final latitudeScale = distance.as(LengthUnit.Meter, point,
-        LatLng(point.latitude + 0.001, point.longitude)) / 0.001;
-    final longitudeScale = distance.as(LengthUnit.Meter, point,
-        LatLng(point.latitude, point.longitude + 0.001)) / 0.001;
-    var nearestSquared = double.infinity;
-    for (var i = 0; i < _route.length - 1; i++) {
-      final a = _route[i];
-      final b = _route[i + 1];
-      final ax = (a.longitude - point.longitude) * longitudeScale;
-      final ay = (a.latitude - point.latitude) * latitudeScale;
-      final dx = (b.longitude - a.longitude) * longitudeScale;
-      final dy = (b.latitude - a.latitude) * latitudeScale;
-      final lengthSquared = dx * dx + dy * dy;
-      final t = lengthSquared == 0 ? 0.0 :
-          (-(ax * dx + ay * dy) / lengthSquared).clamp(0.0, 1.0).toDouble();
-      final x = ax + t * dx;
-      final y = ay + t * dy;
-      final squared = x * x + y * y;
-      if (squared < nearestSquared) nearestSquared = squared;
-    }
-    if (nearestSquared <= 60 * 60) {
+    final match = _lastProjection;
+    final threshold = math.max(35.0, fix.accuracy * 2.0);
+    // Hysteresis: uncertain fixes neither trigger a recalculation nor voice prompts.
+    if (match != null && match.offset <= threshold &&
+        !match.wrongDirection) {
       _offRouteFixes = 0;
+      _offRouteSince = null;
       return;
     }
-    _offRouteFixes++;
     final now = DateTime.now();
-    if (_offRouteFixes < 3 || (_lastRecalculation != null &&
+    _offRouteSince ??= now;
+    _offRouteFixes++;
+    if (_offRouteFixes < 3 || now.difference(_offRouteSince!).inSeconds < 5 ||
+        (_lastRecalculation != null &&
         now.difference(_lastRecalculation!).inSeconds < 30)) return;
     _offRouteFixes = 0;
+    _offRouteSince = null;
     _lastRecalculation = now;
     unawaited(_calculateRoute(recalculating: true));
   }
@@ -412,7 +422,8 @@ class _MapScreenState extends State<MapScreen> {
   void _moveNavigationCamera(LatLng point, Position fix) {
     // At low speed the compass heading is noisy: retain the previous bearing.
     if (fix.speed >= 2.0 && fix.heading.isFinite && fix.heading >= 0) {
-      _heading = fix.heading;
+      final delta = (fix.heading - _heading + 540) % 360 - 180;
+      _heading = (_heading + delta * 0.45 + 360) % 360;
     }
     final turnNear = _distanceToTurn != null && _distanceToTurn! < 180;
     final zoom = turnNear ? 17.5 : (fix.speed >= 17 ? 15.5 : 16.5);
@@ -425,7 +436,7 @@ class _MapScreenState extends State<MapScreen> {
       _stopVoice();
       _departurePending = false;
       _arrivalPending = false;
-      setState(() => _navigationMode = false);
+      setState(() { _navigationMode = false; _matchedPosition = null; _guidanceReliable = false; });
       _controller.rotate(0);
       return;
     }
@@ -463,32 +474,110 @@ class _MapScreenState extends State<MapScreen> {
       ? '${(meters / 1000).toStringAsFixed(1)} km'
       : '${(meters / 10).round() * 10} m';
 
-  void _updateGuidance(LatLng point) {
-    if (_maneuvers.isEmpty || _route.isEmpty) return;
+  // Route chainage is measured along its geometry, not between GPS and junction.
+  List<double> _buildChainage(List<LatLng> points) {
     const distance = Distance();
-    // Find the nearest point of the displayed route to estimate remaining distance.
-    var nearest = 0;
-    var best = double.infinity;
-    for (var i = 0; i < _route.length; i++) {
-      final d = distance.as(LengthUnit.Meter, point, _route[i]);
-      if (d < best) {
-        best = d;
-        nearest = i;
-      }
+    final chainage = <double>[0];
+    for (var i = 1; i < points.length; i++) {
+      chainage.add(chainage.last + distance.as(LengthUnit.Meter, points[i - 1], points[i]));
     }
-    var remaining = distance.as(LengthUnit.Meter, point, _route[nearest]);
-    for (var i = nearest; i < _route.length - 1; i++) {
-      remaining += distance.as(LengthUnit.Meter, _route[i], _route[i + 1]);
+    return chainage;
+  }
+
+  _RouteMatch? _project(LatLng point, Position fix) {
+    if (_route.length < 2 || _routeChainage.length != _route.length) return null;
+    const distance = Distance();
+    final latitudeScale = distance.as(LengthUnit.Meter, point,
+        LatLng(point.latitude + 0.001, point.longitude)) / 0.001;
+    final longitudeScale = distance.as(LengthUnit.Meter, point,
+        LatLng(point.latitude, point.longitude + 0.001)) / 0.001;
+    final elapsed = _lastMatchAt == null ? 10.0 :
+        DateTime.now().difference(_lastMatchAt!).inMilliseconds / 1000.0;
+    final speed = fix.speed.isFinite && fix.speed >= 0 ? fix.speed : 0.0;
+    // Restrict candidates to plausible progress around the last reliable match:
+    // crossings and return loops must not jump the cursor kilometres forward.
+    final forward = (speed * elapsed + 85).clamp(100.0, 1500.0);
+    final backward = (speed * elapsed + 50).clamp(60.0, 500.0);
+    final lower = math.max(0.0, _progress - backward);
+    final upper = math.min(_routeChainage.last, _progress + forward);
+    final hasHeading = speed >= 3 && fix.heading.isFinite &&
+        fix.heading >= 0 && fix.heading < 360;
+    _RouteMatch? best;
+    var bestScore = double.infinity;
+    for (var i = 0; i < _route.length - 1; i++) {
+      final from = _routeChainage[i];
+      final to = _routeChainage[i + 1];
+      if (to < lower || from > upper || to <= from) continue;
+      final a = _route[i];
+      final b = _route[i + 1];
+      final ax = (a.longitude - point.longitude) * longitudeScale;
+      final ay = (a.latitude - point.latitude) * latitudeScale;
+      final dx = (b.longitude - a.longitude) * longitudeScale;
+      final dy = (b.latitude - a.latitude) * latitudeScale;
+      final lengthSquared = dx * dx + dy * dy;
+      if (lengthSquared < 0.01) continue;
+      final t = (-(ax * dx + ay * dy) / lengthSquared).clamp(0.0, 1.0).toDouble();
+      final along = from + (to - from) * t;
+      if (along < lower || along > upper) continue;
+      final x = ax + t * dx;
+      final y = ay + t * dy;
+      final offset = math.sqrt(x * x + y * y);
+      final bearing = (math.atan2(dx, dy) * 180 / math.pi + 360) % 360;
+      final angle = hasHeading ? ((bearing - fix.heading + 540) % 360 - 180).abs() : 0.0;
+      final score = offset + angle * 0.20 + (along - _progress).abs() * 0.035;
+      if (score >= bestScore) continue;
+      bestScore = score;
+      best = _RouteMatch(
+        LatLng(a.latitude + (b.latitude - a.latitude) * t,
+            a.longitude + (b.longitude - a.longitude) * t),
+        along, offset, hasHeading && angle > 110,
+      );
     }
-    _remainingMeters = remaining;
-    // Advance only after reaching a maneuver, never skip based on an inaccurate fix.
-    while (_nextManeuver < _maneuvers.length - 1) {
-      final location = _maneuvers[_nextManeuver]['point'] as LatLng;
-      if (distance.as(LengthUnit.Meter, point, location) > 35) break;
+    return best;
+  }
+
+  void _updateGuidance(LatLng point, Position fix) {
+    _matchedPosition = null;
+    _guidanceReliable = false;
+    _lastProjection = null;
+    if (fix.accuracy > 25 || _routeChainage.length < 2 || _maneuvers.isEmpty) return;
+    final match = _project(point, fix);
+    _lastProjection = match;
+    final snapRadius = (fix.accuracy * 1.5).clamp(12.0, 28.0);
+    if (match == null || match.offset > snapRadius || match.wrongDirection) return;
+
+    _guidanceReliable = true;
+    _lastMatchAt = DateTime.now();
+    // Suppress tiny stationary oscillations, without lagging behind a moving car.
+    final stationary = fix.speed.isFinite && fix.speed >= 0 && fix.speed < 1.0;
+    final delta = match.along - _progress;
+    if ((!stationary && (delta >= 0 || delta < -8)) || (stationary && delta.abs() > 6)) {
+      _progress = match.along;
+    }
+    _matchedPosition = (match.along - _progress).abs() > 0.1
+        ? _pointAt(_progress) : match.point;
+    _remainingMeters = math.max(0.0, _routeChainage.last - _progress);
+    _rawDistanceToEnd = const Distance(roundResult: false).as(LengthUnit.Meter, point, _route.last);
+    // Keep the current instruction until the intersection has actually been passed.
+    while (_nextManeuver < _maneuvers.length - 1 &&
+        _progress >= (_maneuvers[_nextManeuver]['along'] as double) + 8) {
       _nextManeuver++;
     }
-    _distanceToTurn = distance.as(
-      LengthUnit.Meter, point, _maneuvers[_nextManeuver]['point'] as LatLng);
+    _distanceToTurn = math.max(0.0, (_maneuvers[_nextManeuver]['along'] as double) - _progress);
+  }
+
+  LatLng _pointAt(double along) {
+    for (var i = 1; i < _routeChainage.length; i++) {
+      if (_routeChainage[i] < along) continue;
+      final length = _routeChainage[i] - _routeChainage[i - 1];
+      if (length <= 0) continue;
+      final t = ((along - _routeChainage[i - 1]) / length).clamp(0.0, 1.0);
+      final a = _route[i - 1];
+      final b = _route[i];
+      return LatLng(a.latitude + (b.latitude - a.latitude) * t,
+          a.longitude + (b.longitude - a.longitude) * t);
+    }
+    return _route.last;
   }
 
   Future<void> _calculateRoute({bool recalculating = false}) async {
@@ -518,6 +607,7 @@ class _MapScreenState extends State<MapScreen> {
     }
     try {
       final start = _position!;
+      final requestedAt = DateTime.now();
       final end = _selected!;
       // Public OSRM demo endpoint: prototype only, not a production SLA.
       final coordinates =
@@ -540,17 +630,41 @@ class _MapScreenState extends State<MapScreen> {
       if (!mounted || points.isEmpty || _selected != end || (recalculating && !_navigationMode)) return;
       final legs = route['legs'] as List<dynamic>? ?? [];
       final maneuvers = <Map<String, dynamic>>[];
+      final chainage = _buildChainage(points);
+      final osrmLength = (route['distance'] as num).toDouble();
+      double stepDistance = 0;
+      double previousAlong = 0;
       for (final leg in legs) {
         final steps = (leg as Map<String, dynamic>)['steps'] as List<dynamic>? ?? [];
         for (final raw in steps) {
           final step = raw as Map<String, dynamic>;
           final maneuver = step['maneuver'] as Map<String, dynamic>? ?? {};
           final location = maneuver['location'] as List<dynamic>?;
+          final expectedAlong = osrmLength > 0 ? (stepDistance / osrmLength * chainage.last).clamp(0.0, chainage.last).toDouble() : 0.0;
+          stepDistance += (step['distance'] as num?)?.toDouble() ?? 0.0;
           if (location == null || location.length < 2) continue;
+          final junction = LatLng((location[1] as num).toDouble(), (location[0] as num).toDouble());
+          double along = math.max(previousAlong, expectedAlong);
+          var bestJunction = double.infinity;
+          // OSRM maneuver coordinates normally coincide with a full-route vertex.
+          // Prefer that vertex near the cumulative step distance, in route order.
+          for (var i = 0; i < points.length; i++) {
+            if (chainage[i] < previousAlong || (chainage[i] - expectedAlong).abs() > 120) continue;
+            final offset = const Distance(roundResult: false).as(LengthUnit.Meter, junction, points[i]);
+            if (offset > 4) continue;
+            final score = offset + (chainage[i] - expectedAlong).abs() * 0.1;
+            if (score < bestJunction) {
+              bestJunction = score;
+              along = chainage[i];
+            }
+          }
+          if (maneuver['type'] == 'arrive') along = chainage.last;
+          previousAlong = along;
           maneuvers.add({
-            'point': LatLng((location[1] as num).toDouble(), (location[0] as num).toDouble()),
+            'point': junction,
             'text': _instruction(maneuver),
             'type': maneuver['type'],
+            'along': along,
             'modifier': maneuver['modifier'],
           });
         }
@@ -563,15 +677,22 @@ class _MapScreenState extends State<MapScreen> {
       _departurePending = !recalculating && _voiceEnabled;
       setState(() {
         _route = points;
+        _routeChainage = chainage;
+        _progress = 0;
+        _lastMatchAt = requestedAt;
+        _matchedPosition = null;
+        _guidanceReliable = false;
+        _rawDistanceToEnd = null;
+        _offRouteSince = null;
         _offRouteFixes = 0;
+        if (!recalculating) _lastRecalculation = null;
         _navigationMode = true;
         _maneuvers = maneuvers;
         _nextManeuver = maneuvers.length > 1 ? 1 : 0;
-        _routeLengthMeters = (route['distance'] as num).toDouble();
+        _routeLengthMeters = chainage.last;
         _routeDurationSeconds = (route['duration'] as num).toDouble();
         _remainingMeters = _routeLengthMeters;
-        _distanceToTurn = null;
-        _updateGuidance(_position ?? start);
+        _distanceToTurn = maneuvers.isEmpty ? null : maneuvers[_nextManeuver]['along'] as double;
         _message = 'Navigation activée : ${distanceKm.toStringAsFixed(1)} km, environ $minutes min.';
       });
       _controller.move(_position ?? start, 17);
@@ -643,16 +764,17 @@ class _MapScreenState extends State<MapScreen> {
 
   Widget _navigationBanner() {
     final instruction = _arrived ? 'Vous êtes arrivé à destination' :
-        (_maneuvers.isEmpty ? 'Suivez l’itinéraire' : _maneuvers[_nextManeuver]['text'] as String);
+        (!_guidanceReliable && !_routing ? 'Position GPS en cours de confirmation' :
+        (_maneuvers.isEmpty ? 'Suivez l’itinéraire' : _maneuvers[_nextManeuver]['text'] as String));
     return Container(
       color: const Color(0xff174a65),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
       child: Row(children: [
-        Icon(_maneuverIcon(), size: 56, color: Colors.white),
+        Icon(!_guidanceReliable && !_arrived ? Icons.gps_not_fixed : _maneuverIcon(), size: 56, color: Colors.white),
         const SizedBox(width: 12),
         Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Text(_arrived ? 'ARRIVÉE' : (_routing ? 'RECALCUL EN COURS' :
-              (_distanceToTurn == null ? 'NAVIGATION ACTIVE' : _formatDistance(_distanceToTurn!))),
+              (!_guidanceReliable ? 'GPS EN COURS' : (_distanceToTurn == null ? 'NAVIGATION ACTIVE' : _formatDistance(_distanceToTurn!)))),
               style: const TextStyle(color: Colors.white, fontSize: 24, fontWeight: FontWeight.bold)),
           Text(instruction, maxLines: 2, overflow: TextOverflow.ellipsis,
               style: const TextStyle(color: Colors.white, fontSize: 17)),
@@ -807,7 +929,7 @@ class _MapScreenState extends State<MapScreen> {
                 Marker(point: _selected!, width: 44, height: 44,
                   child: const Icon(Icons.place, size: 42, color: Colors.red)),
               if (_position != null)
-                Marker(point: _position!, width: 32, height: 32,
+                Marker(point: _navigationMode ? (_matchedPosition ?? _position!) : _position!, width: 32, height: 32,
                   child: const Icon(Icons.my_location, size: 30, color: Colors.blue)),
             ]),
             const RichAttributionWidget(
@@ -825,4 +947,12 @@ class _MapScreenState extends State<MapScreen> {
       ]),
     );
   }
+}
+
+class _RouteMatch {
+  final LatLng point;
+  final double along;
+  final double offset;
+  final bool wrongDirection;
+  const _RouteMatch(this.point, this.along, this.offset, this.wrongDirection);
 }
