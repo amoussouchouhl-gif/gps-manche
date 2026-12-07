@@ -6,6 +6,8 @@ on:
       - 'lib/**'
       - 'pubspec.yaml'
       - 'android/**'
+      - 'assets/**'
+      - 'prototype_ban_osm/build_ban_overlay.py'
       - '.github/workflows/build-android-apk.yml'
 jobs:
   apk:
@@ -17,6 +19,13 @@ jobs:
         with:
           channel: stable
           cache: true
+      - name: Generate overlay from official BAN Manche data
+        run: |
+          for attempt in 1 2 3; do
+            python3 prototype_ban_osm/build_ban_overlay.py && exit 0
+            sleep 5
+          done
+          exit 1
       - name: Create Android platform if absent
         run: flutter create --platforms=android --project-name gps_manche --org fr.gpsmanche .
       - name: Add Android permissions

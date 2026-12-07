@@ -8,6 +8,7 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
+import 'ban_overlay.dart';
 
 void main() => runApp(const GpsMancheApp());
 
@@ -61,6 +62,7 @@ class _MapScreenState extends State<MapScreen> {
   StreamSubscription<Position>? _positionSubscription;
   bool _following = false;
   bool _navigationMode = false;
+  bool _banOverlayEnabled = true;
   double _heading = 0;
   bool _startingNavigation = false;
   int _offRouteFixes = 0;
@@ -815,6 +817,11 @@ class _MapScreenState extends State<MapScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: Text(_navigationMode ? 'Navigation' : 'GPS Manche'), actions: [
+        TextButton.icon(
+          onPressed: () => setState(() => _banOverlayEnabled = !_banOverlayEnabled),
+          icon: Icon(_banOverlayEnabled ? Icons.layers : Icons.layers_clear),
+          label: const Text('BAN'),
+        ),
         if (_navigationMode)
           IconButton(onPressed: _toggleNavigationMode, icon: const Icon(Icons.close), tooltip: 'Quitter la navigation'),
         IconButton(onPressed: _toggleVoice,
@@ -920,6 +927,7 @@ class _MapScreenState extends State<MapScreen> {
               urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
               userAgentPackageName: 'fr.gpsmanche.app',
             ),
+            BanOverlayLayer(enabled: _banOverlayEnabled),
             if (_route.isNotEmpty)
               PolylineLayer(polylines: [
                 Polyline(points: _route, strokeWidth: 5, color: Colors.blue),
@@ -932,13 +940,19 @@ class _MapScreenState extends State<MapScreen> {
                 Marker(point: _navigationMode ? (_matchedPosition ?? _position!) : _position!, width: 32, height: 32,
                   child: const Icon(Icons.my_location, size: 30, color: Colors.blue)),
             ]),
-            const RichAttributionWidget(
+            RichAttributionWidget(
               attributions: [
-                TextSourceAttribution('© OpenStreetMap contributors'),
+                const TextSourceAttribution('© OpenStreetMap contributors'),
+                if (_banOverlayEnabled) const TextSourceAttribution('Base Adresse Nationale · Licence Ouverte 2.0'),
               ],
             ),
           ],
         )),
+        if (!_navigationMode && _banOverlayEnabled) const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+          child: Text('BAN : repères de voies au zoom 16+ · OSM inchangé',
+            style: TextStyle(fontSize: 11), textAlign: TextAlign.center),
+        ),
         if (_navigationMode) _navigationFooter(),
         if (!_navigationMode) Padding(
           padding: const EdgeInsets.all(12),
