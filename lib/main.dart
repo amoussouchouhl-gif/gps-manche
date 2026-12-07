@@ -40,6 +40,8 @@ class _MapScreenState extends State<MapScreen> {
   String _message = 'Recherchez une adresse dans la Manche.';
   bool _busy = false;
   Timer? _timer;
+  StreamSubscription<Position>? _positionSubscription;
+  bool _following = false;
   int _request = 0;
   List<Map<String, dynamic>> _suggestions = [];
 
@@ -181,6 +183,61 @@ class _MapScreenState extends State<MapScreen> {
   }
 
 
+  Future<void> _toggleFollowing() async {
+    if (_following) {
+      await _positionSubscription?.cancel();
+      _positionSubscription = null;
+      if (mounted) setState(() {
+        _following = false;
+        _message = 'Suivi GPS arrêté.';
+      });
+      return;
+    }
+    try {
+      if (!await Geolocator.isLocationServiceEnabled()) {
+        if (mounted) setState(() => _message = 'Activez la localisation du téléphone.');
+        return;
+      }
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        if (mounted) setState(() => _message = 'Autorisation GPS refusée.');
+        return;
+      }
+      await _positionSubscription?.cancel();
+      _positionSubscription = Geolocator.getPositionStream(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.bestForNavigation,
+          distanceFilter: 5,
+        ),
+      ).listen((fix) {
+        if (!mounted || !_following || fix.accuracy > 100) return;
+        final point = LatLng(fix.latitude, fix.longitude);
+        setState(() {
+          _position = point;
+          _message = 'Suivi GPS actif : précision ±${fix.accuracy.round()} m.';
+        });
+        _controller.move(point, _controller.camera.zoom < 15 ? 16 : _controller.camera.zoom);
+      }, onError: (Object error) {
+        if (mounted) setState(() {
+          _following = false;
+          _message = 'Suivi GPS interrompu. Réessayez.';
+        });
+        _positionSubscription?.cancel();
+        _positionSubscription = null;
+      });
+      if (mounted) setState(() {
+        _following = true;
+        _message = 'Recherche de la position GPS en continu…';
+      });
+    } catch (_) {
+      if (mounted) setState(() => _message = 'Impossible de démarrer le suivi GPS.');
+    }
+  }
+
   Future<void> _calculateRoute() async {
     if (_selected == null) {
       setState(() => _message = 'Choisissez une destination.');
@@ -237,6 +294,7 @@ class _MapScreenState extends State<MapScreen> {
   @override
   void dispose() {
     _timer?.cancel();
+    _positionSubscription?.cancel();
     _search.dispose();
     _controller.dispose();
     super.dispose();
@@ -281,6 +339,14 @@ class _MapScreenState extends State<MapScreen> {
               label: Text(_routing ? 'Calcul du trajet…' : 'Y aller'),
             ),
           ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          child: OutlinedButton.icon(
+            onPressed: _toggleFollowing,
+            icon: Icon(_following ? Icons.gps_off : Icons.gps_fixed),
+            label: Text(_following ? 'Arrêter le suivi GPS' : 'Suivre ma position'),
+          ),
+        ),
         if (_suggestions.isNotEmpty)
           ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 210),
