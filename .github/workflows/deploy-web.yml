@@ -1,4 +1,4 @@
-name: Deploy GPS Manche Web
+name: Deploy Adressage Libre Manche Web
 on:
   workflow_dispatch:
   push:
@@ -22,6 +22,8 @@ jobs:
         with:
           channel: stable
           flutter-version: '3.50.2'
+      - name: Verify Flutter web base href placeholder
+        run: grep -Fq '<base href="$FLUTTER_BASE_HREF">' web/index.html
       - run: flutter pub get
       - run: flutter build web --release --target lib/main_web.dart --base-href /gps-manche/
       - uses: actions/configure-pages@v5
