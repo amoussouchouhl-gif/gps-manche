@@ -46,6 +46,8 @@ class _MapScreenState extends State<MapScreen> {
   Timer? _timer;
   StreamSubscription<Position>? _positionSubscription;
   bool _following = false;
+  bool _navigationMode = false;
+  double _heading = 0;
   int _request = 0;
   List<Map<String, dynamic>> _suggestions = [];
 
@@ -87,6 +89,7 @@ class _MapScreenState extends State<MapScreen> {
       _search.text = (p['label'] ?? '').toString();
       _selected = point;
       _route = [];
+      _navigationMode = false;
       _maneuvers = [];
       _distanceToTurn = null;
       _remainingMeters = null;
@@ -133,6 +136,7 @@ class _MapScreenState extends State<MapScreen> {
       setState(() {
         _selected = point;
         _route = [];
+        _navigationMode = false;
         _maneuvers = [];
         _distanceToTurn = null;
         _remainingMeters = null;
@@ -232,7 +236,11 @@ class _MapScreenState extends State<MapScreen> {
           _updateGuidance(point);
           _message = 'Suivi GPS actif : précision ±${fix.accuracy.round()} m.';
         });
-        _controller.move(point, _controller.camera.zoom < 15 ? 16 : _controller.camera.zoom);
+        if (_navigationMode && _route.isNotEmpty) {
+          _moveNavigationCamera(point, fix);
+        } else {
+          _controller.move(point, _controller.camera.zoom < 15 ? 16 : _controller.camera.zoom);
+        }
       }, onError: (Object error) {
         if (mounted) setState(() {
           _following = false;
@@ -247,6 +255,27 @@ class _MapScreenState extends State<MapScreen> {
       });
     } catch (_) {
       if (mounted) setState(() => _message = 'Impossible de démarrer le suivi GPS.');
+    }
+  }
+
+  void _moveNavigationCamera(LatLng point, Position fix) {
+    // At low speed the compass heading is noisy: retain the previous bearing.
+    if (fix.speed >= 2.0 && fix.heading.isFinite && fix.heading >= 0) {
+      _heading = fix.heading;
+    }
+    final turnNear = _distanceToTurn != null && _distanceToTurn! < 180;
+    final zoom = turnNear ? 17.5 : (fix.speed >= 17 ? 15.5 : 16.5);
+    _controller.move(point, zoom);
+    _controller.rotate(-_heading);
+  }
+
+  void _toggleNavigationMode() {
+    setState(() => _navigationMode = !_navigationMode);
+    if (_navigationMode && _position != null) {
+      _controller.move(_position!, 16.5);
+      _controller.rotate(-_heading);
+    } else {
+      _controller.rotate(0);
     }
   }
 
@@ -352,6 +381,7 @@ class _MapScreenState extends State<MapScreen> {
       final minutes = ((route['duration'] as num).toDouble() / 60).round();
       setState(() {
         _route = points;
+        _navigationMode = true;
         _maneuvers = maneuvers;
         _nextManeuver = maneuvers.length > 1 ? 1 : 0;
         _remainingMeters = (route['distance'] as num).toDouble();
@@ -359,13 +389,15 @@ class _MapScreenState extends State<MapScreen> {
         _updateGuidance(start);
         _message = 'Trajet : ${distanceKm.toStringAsFixed(1)} km, environ $minutes min. Indications visuelles actives.';
       });
-      _controller.fitCamera(CameraFit.coordinates(
-        coordinates: points,
-        padding: const EdgeInsets.all(36),
-      ));
+      _controller.move(start, 16.5);
+      _controller.rotate(-_heading);
+      if (!_following) {
+        await _toggleFollowing();
+      }
     } catch (_) {
       if (mounted) setState(() {
         _route = [];
+        _navigationMode = false;
         _maneuvers = [];
         _distanceToTurn = null;
         _remainingMeters = null;
@@ -432,6 +464,15 @@ class _MapScreenState extends State<MapScreen> {
             label: Text(_following ? 'Arrêter le suivi GPS' : 'Suivre ma position'),
           ),
         ),
+        if (_route.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: OutlinedButton.icon(
+              onPressed: _toggleNavigationMode,
+              icon: Icon(_navigationMode ? Icons.navigation : Icons.map_outlined),
+              label: Text(_navigationMode ? 'Mode navigation actif · Désactiver' : 'Activer le mode navigation'),
+            ),
+          ),
         if (_maneuvers.isNotEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
