@@ -8,6 +8,8 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
+import 'ban_overlay.dart';
+import 'ban_geocoding.dart';
 
 void main() => runApp(const GpsMancheApp());
 
@@ -61,6 +63,7 @@ class _MapScreenState extends State<MapScreen> {
   StreamSubscription<Position>? _positionSubscription;
   bool _following = false;
   bool _navigationMode = false;
+  bool _banOverlayEnabled = true;
   double _heading = 0;
   bool _startingNavigation = false;
   int _offRouteFixes = 0;
@@ -167,20 +170,13 @@ class _MapScreenState extends State<MapScreen> {
     }
     _timer = Timer(const Duration(milliseconds: 350), () async {
       try {
-        final uri = Uri.https('data.geopf.fr', '/geocodage/search',
-            {'q': query.trim(), 'limit': '10'});
-        final response = await http.get(uri).timeout(const Duration(seconds: 8));
-        if (response.statusCode != 200) return;
-        final features = (jsonDecode(response.body) as Map<String, dynamic>)['features']
-            as List<dynamic>? ?? [];
-        final matches = features.cast<Map<String, dynamic>>().where((feature) {
-          final p = feature['properties'] as Map<String, dynamic>? ?? {};
-          return (p['citycode'] ?? '').toString().startsWith('50') ||
-              (p['postcode'] ?? '').toString().startsWith('50');
-        }).take(5).toList();
+        final matches = (await BanGeocoding.search(query)).take(5).toList();
         if (mounted && id == _request) setState(() => _suggestions = matches);
       } catch (_) {
-        if (mounted && id == _request) setState(() => _suggestions = []);
+        if (mounted && id == _request) setState(() {
+          _suggestions = [];
+          _message = 'Service BAN indisponible. Vérifiez la connexion.';
+        });
       }
     });
   }
@@ -216,25 +212,9 @@ class _MapScreenState extends State<MapScreen> {
     if (query.isEmpty) return;
     setState(() => _busy = true);
     try {
-      final uri = Uri.https('data.geopf.fr', '/geocodage/search',
-          {'q': query, 'limit': '5'});
-      final response = await http.get(uri).timeout(const Duration(seconds: 12));
-      if (response.statusCode != 200) {
-        throw Exception('Service de recherche indisponible');
-      }
-      final decoded = jsonDecode(response.body) as Map<String, dynamic>;
-      final features = decoded['features'] as List<dynamic>? ?? [];
-      Map<String, dynamic>? match;
-      for (final item in features) {
-        final candidate = item as Map<String, dynamic>;
-        final props = candidate['properties'] as Map<String, dynamic>? ?? {};
-        final postcode = (props['postcode'] ?? '').toString();
-        final citycode = (props['citycode'] ?? '').toString();
-        if (citycode.startsWith('50') || postcode.startsWith('50')) {
-          match = candidate;
-          break;
-        }
-      }
+      final matches = await BanGeocoding.search(query, limit: 5);
+      if (!mounted) return;
+      final match = matches.isEmpty ? null : matches.first;
       if (match == null) {
         setState(() => _message = 'Aucune adresse trouvée dans la Manche.');
         return;
@@ -257,7 +237,7 @@ class _MapScreenState extends State<MapScreen> {
       });
       _controller.move(point, 16);
     } catch (_) {
-      setState(() => _message = 'Recherche impossible. Vérifiez la connexion.');
+      if (mounted) setState(() => _message = 'Service BAN indisponible. Vérifiez la connexion.');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -815,6 +795,11 @@ class _MapScreenState extends State<MapScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: Text(_navigationMode ? 'Navigation' : 'GPS Manche'), actions: [
+        TextButton.icon(
+          onPressed: () => setState(() => _banOverlayEnabled = !_banOverlayEnabled),
+          icon: Icon(_banOverlayEnabled ? Icons.layers : Icons.layers_clear),
+          label: const Text('BAN'),
+        ),
         if (_navigationMode)
           IconButton(onPressed: _toggleNavigationMode, icon: const Icon(Icons.close), tooltip: 'Quitter la navigation'),
         IconButton(onPressed: _toggleVoice,
@@ -920,6 +905,7 @@ class _MapScreenState extends State<MapScreen> {
               urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
               userAgentPackageName: 'fr.gpsmanche.app',
             ),
+            BanOverlayLayer(enabled: _banOverlayEnabled),
             if (_route.isNotEmpty)
               PolylineLayer(polylines: [
                 Polyline(points: _route, strokeWidth: 5, color: Colors.blue),
@@ -932,13 +918,19 @@ class _MapScreenState extends State<MapScreen> {
                 Marker(point: _navigationMode ? (_matchedPosition ?? _position!) : _position!, width: 32, height: 32,
                   child: const Icon(Icons.my_location, size: 30, color: Colors.blue)),
             ]),
-            const RichAttributionWidget(
+            RichAttributionWidget(
               attributions: [
-                TextSourceAttribution('© OpenStreetMap contributors'),
+                const TextSourceAttribution('© OpenStreetMap contributors'),
+                if (_banOverlayEnabled) const TextSourceAttribution('Base Adresse Nationale · Licence Ouverte 2.0'),
               ],
             ),
           ],
         )),
+        if (!_navigationMode && _banOverlayEnabled) const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+          child: Text('BAN : données en ligne au zoom 16+ · OSM inchangé',
+            style: TextStyle(fontSize: 11), textAlign: TextAlign.center),
+        ),
         if (_navigationMode) _navigationFooter(),
         if (!_navigationMode) Padding(
           padding: const EdgeInsets.all(12),
