@@ -6,7 +6,7 @@ import 'ban_geocoding.dart';
 import 'ban_overlay.dart';
 
 void main() => runApp(const MaterialApp(
-  title: 'GPS Manche — Carte',
+  title: 'Adressage Libre Manche',
   debugShowCheckedModeBanner: false,
   home: PublicMap(),
 ));
@@ -74,7 +74,7 @@ class _PublicMapState extends State<PublicMap> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('GPS Manche — Carte interactive')),
+    appBar: AppBar(title: const Text('Adressage Libre Manche')),
     body: Stack(children: [
       FlutterMap(
         mapController: _controller,
