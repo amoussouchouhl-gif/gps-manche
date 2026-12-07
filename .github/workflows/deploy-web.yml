@@ -21,7 +21,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-          flutter-version: '3.24.5'
+          flutter-version: '3.50.2'
       - run: flutter pub get
       - run: flutter build web --release --target lib/main_web.dart --base-href /gps-manche/
       - uses: actions/configure-pages@v5
