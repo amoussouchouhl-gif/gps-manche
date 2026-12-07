@@ -7,7 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:http/http.dart' as http;
-import 'ban_live_feed.dart';
+import 'ban_live_feed.dart' if (dart.library.html) 'ban_live_feed_web.dart';
 
 /// Independent BAN name anchors and explicitly approved road segments.
 /// Neither layer modifies OSM data or replaces the routing graph.
