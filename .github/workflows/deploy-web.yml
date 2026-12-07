@@ -27,6 +27,8 @@ jobs:
       - run: flutter pub get
       - run: flutter build web --release --target lib/main_web.dart --base-href /gps-manche/
       - uses: actions/configure-pages@v5
+        with:
+          enablement: true
       - uses: actions/upload-pages-artifact@v3
         with:
           path: build/web
