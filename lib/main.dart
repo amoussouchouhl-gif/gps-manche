@@ -49,6 +49,8 @@ class _MapScreenState extends State<MapScreen> {
   bool _navigationMode = false;
   double _heading = 0;
   bool _startingNavigation = false;
+  int _offRouteFixes = 0;
+  DateTime? _lastRecalculation;
   int _request = 0;
   List<Map<String, dynamic>> _suggestions = [];
 
@@ -239,6 +241,7 @@ class _MapScreenState extends State<MapScreen> {
         });
         if (_navigationMode && _route.isNotEmpty) {
           _moveNavigationCamera(point, fix);
+          _checkOffRoute(point, fix);
         } else {
           _controller.move(point, _controller.camera.zoom < 15 ? 16 : _controller.camera.zoom);
         }
@@ -257,6 +260,47 @@ class _MapScreenState extends State<MapScreen> {
     } catch (_) {
       if (mounted) setState(() => _message = 'Impossible de démarrer le suivi GPS.');
     }
+  }
+
+  void _checkOffRoute(LatLng point, Position fix) {
+    if (_routing || _startingNavigation || _route.length < 2 ||
+        fix.accuracy > 25 || !_navigationMode) {
+      _offRouteFixes = 0;
+      return;
+    }
+    // Local metric projection onto each route segment, not just its vertices.
+    const distance = Distance();
+    final latitudeScale = distance.as(LengthUnit.Meter, point,
+        LatLng(point.latitude + 0.001, point.longitude)) / 0.001;
+    final longitudeScale = distance.as(LengthUnit.Meter, point,
+        LatLng(point.latitude, point.longitude + 0.001)) / 0.001;
+    var nearestSquared = double.infinity;
+    for (var i = 0; i < _route.length - 1; i++) {
+      final a = _route[i];
+      final b = _route[i + 1];
+      final ax = (a.longitude - point.longitude) * longitudeScale;
+      final ay = (a.latitude - point.latitude) * latitudeScale;
+      final dx = (b.longitude - a.longitude) * longitudeScale;
+      final dy = (b.latitude - a.latitude) * latitudeScale;
+      final lengthSquared = dx * dx + dy * dy;
+      final t = lengthSquared == 0 ? 0.0 :
+          (-(ax * dx + ay * dy) / lengthSquared).clamp(0.0, 1.0).toDouble();
+      final x = ax + t * dx;
+      final y = ay + t * dy;
+      final squared = x * x + y * y;
+      if (squared < nearestSquared) nearestSquared = squared;
+    }
+    if (nearestSquared <= 60 * 60) {
+      _offRouteFixes = 0;
+      return;
+    }
+    _offRouteFixes++;
+    final now = DateTime.now();
+    if (_offRouteFixes < 3 || (_lastRecalculation != null &&
+        now.difference(_lastRecalculation!).inSeconds < 30)) return;
+    _offRouteFixes = 0;
+    _lastRecalculation = now;
+    unawaited(_calculateRoute(recalculating: true));
   }
 
   void _moveNavigationCamera(LatLng point, Position fix) {
@@ -338,7 +382,7 @@ class _MapScreenState extends State<MapScreen> {
       LengthUnit.Meter, point, _maneuvers[_nextManeuver]['point'] as LatLng);
   }
 
-  Future<void> _calculateRoute() async {
+  Future<void> _calculateRoute({bool recalculating = false}) async {
     if (_startingNavigation) return;
     if (_selected == null) {
       setState(() => _message = 'Choisissez une destination.');
@@ -355,7 +399,10 @@ class _MapScreenState extends State<MapScreen> {
       }
     }
     if (_routing) return;
-    setState(() => _routing = true);
+    setState(() {
+      _routing = true;
+      if (recalculating) _message = 'Recalcul de l’itinéraire en cours…';
+    });
     try {
       final start = _position!;
       final end = _selected!;
@@ -377,7 +424,7 @@ class _MapScreenState extends State<MapScreen> {
         final xy = raw as List<dynamic>;
         return LatLng((xy[1] as num).toDouble(), (xy[0] as num).toDouble());
       }).toList();
-      if (!mounted || points.isEmpty) return;
+      if (!mounted || points.isEmpty || _selected != end || (recalculating && !_navigationMode)) return;
       final legs = route['legs'] as List<dynamic>? ?? [];
       final maneuvers = <Map<String, dynamic>>[];
       for (final leg in legs) {
@@ -397,21 +444,26 @@ class _MapScreenState extends State<MapScreen> {
       final minutes = ((route['duration'] as num).toDouble() / 60).round();
       setState(() {
         _route = points;
+        _offRouteFixes = 0;
         _navigationMode = true;
         _maneuvers = maneuvers;
         _nextManeuver = maneuvers.length > 1 ? 1 : 0;
         _remainingMeters = (route['distance'] as num).toDouble();
         _distanceToTurn = null;
-        _updateGuidance(start);
+        _updateGuidance(_position ?? start);
         _message = 'Navigation activée : ${distanceKm.toStringAsFixed(1)} km, environ $minutes min.';
       });
-      _controller.move(start, 17);
+      _controller.move(_position ?? start, 17);
       _controller.rotate(-_heading);
       if (!_following) {
         await _toggleFollowing();
       }
     } catch (_) {
       if (mounted) setState(() {
+        if (recalculating) {
+          _message = 'Recalcul impossible. Nouvel essai si vous restez hors itinéraire.';
+          return;
+        }
         _route = [];
         _navigationMode = false;
         _maneuvers = [];
@@ -469,7 +521,7 @@ class _MapScreenState extends State<MapScreen> {
             child: FilledButton.icon(
               onPressed: (_routing || _startingNavigation) ? null : _calculateRoute,
               icon: const Icon(Icons.directions_car),
-              label: Text(_startingNavigation ? 'Recherche GPS…' : (_routing ? 'Calcul du trajet…' : 'Y aller')),
+              label: Text(_startingNavigation ? 'Recherche GPS…' : (_routing ? (_navigationMode ? 'Recalcul du trajet…' : 'Calcul du trajet…') : 'Y aller')),
             ),
           ),
         Padding(
