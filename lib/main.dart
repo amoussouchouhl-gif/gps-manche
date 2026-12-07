@@ -48,6 +48,7 @@ class _MapScreenState extends State<MapScreen> {
   bool _following = false;
   bool _navigationMode = false;
   double _heading = 0;
+  bool _startingNavigation = false;
   int _request = 0;
   List<Map<String, dynamic>> _suggestions = [];
 
@@ -269,14 +270,22 @@ class _MapScreenState extends State<MapScreen> {
     _controller.rotate(-_heading);
   }
 
-  void _toggleNavigationMode() {
-    setState(() => _navigationMode = !_navigationMode);
-    if (_navigationMode && _position != null) {
-      _controller.move(_position!, 16.5);
-      _controller.rotate(-_heading);
-    } else {
+  Future<void> _toggleNavigationMode() async {
+    if (_navigationMode) {
+      setState(() => _navigationMode = false);
       _controller.rotate(0);
+      return;
     }
+    if (_route.isEmpty) {
+      setState(() => _message = 'Calculez d’abord un trajet avec Y aller.');
+      return;
+    }
+    setState(() => _navigationMode = true);
+    if (_position != null) {
+      _controller.move(_position!, 17);
+      _controller.rotate(-_heading);
+    }
+    if (!_following) await _toggleFollowing();
   }
 
   String _instruction(Map<String, dynamic> maneuver) {
@@ -330,13 +339,20 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   Future<void> _calculateRoute() async {
+    if (_startingNavigation) return;
     if (_selected == null) {
       setState(() => _message = 'Choisissez une destination.');
       return;
     }
     if (_position == null) {
-      setState(() => _message = 'Localisez-vous avec le bouton GPS avant de calculer le trajet.');
-      return;
+      setState(() => _startingNavigation = true);
+      await _locate();
+      if (mounted) setState(() => _startingNavigation = false);
+      if (!mounted || _position == null) {
+        if (mounted) setState(() => _message =
+            'Position GPS nécessaire : activez la localisation puis réessayez.');
+        return;
+      }
     }
     if (_routing) return;
     setState(() => _routing = true);
@@ -387,9 +403,9 @@ class _MapScreenState extends State<MapScreen> {
         _remainingMeters = (route['distance'] as num).toDouble();
         _distanceToTurn = null;
         _updateGuidance(start);
-        _message = 'Trajet : ${distanceKm.toStringAsFixed(1)} km, environ $minutes min. Indications visuelles actives.';
+        _message = 'Navigation activée : ${distanceKm.toStringAsFixed(1)} km, environ $minutes min.';
       });
-      _controller.move(start, 16.5);
+      _controller.move(start, 17);
       _controller.rotate(-_heading);
       if (!_following) {
         await _toggleFollowing();
@@ -451,9 +467,9 @@ class _MapScreenState extends State<MapScreen> {
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12),
             child: FilledButton.icon(
-              onPressed: _routing ? null : _calculateRoute,
+              onPressed: (_routing || _startingNavigation) ? null : _calculateRoute,
               icon: const Icon(Icons.directions_car),
-              label: Text(_routing ? 'Calcul du trajet…' : 'Y aller'),
+              label: Text(_startingNavigation ? 'Recherche GPS…' : (_routing ? 'Calcul du trajet…' : 'Y aller')),
             ),
           ),
         Padding(
@@ -470,8 +486,18 @@ class _MapScreenState extends State<MapScreen> {
             child: OutlinedButton.icon(
               onPressed: _toggleNavigationMode,
               icon: Icon(_navigationMode ? Icons.navigation : Icons.map_outlined),
-              label: Text(_navigationMode ? 'Mode navigation actif · Désactiver' : 'Activer le mode navigation'),
+              label: Text(_navigationMode ? 'Navigation ACTIVE · Quitter' : 'Démarrer la navigation'),
             ),
+          ),
+        if (_navigationMode)
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 12, vertical: 3),
+            child: Row(children: [
+              Icon(Icons.navigation, color: Colors.green),
+              SizedBox(width: 8),
+              Expanded(child: Text('MODE NAVIGATION ACTIF',
+                style: TextStyle(fontWeight: FontWeight.bold, color: Colors.green))),
+            ]),
           ),
         if (_maneuvers.isNotEmpty)
           Padding(
