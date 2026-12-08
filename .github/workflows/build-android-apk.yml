@@ -36,7 +36,25 @@ jobs:
           s = p.read_text()
           s = s.replace('<application', '<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>\n    <application', 1)
           s = s.replace('</queries>', '<intent><action android:name="android.intent.action.TTS_SERVICE" /></intent></queries>', 1) if '</queries>' in s else s.replace('</manifest>', '<queries><intent><action android:name="android.intent.action.TTS_SERVICE" /></intent></queries></manifest>', 1)
+          s = s.replace('android:label="gps_manche"', 'android:label="GPS Libre Manche"')
           p.write_text(s)
+          # Android automatically permits sleep when the activity is no longer visible.
+          import re
+          activities = list(Path('android/app/src/main/kotlin').rglob('MainActivity.kt'))
+          if len(activities) != 1:
+              raise SystemExit("Expected one generated MainActivity")
+          activity = activities[0]
+          source = activity.read_text()
+          source, count = re.subn(r'class MainActivity\s*:\s*FlutterActivity\(\)\s*(?:\{\s*\})?\s*$', '''class MainActivity : FlutterActivity() {
+              override fun onCreate(savedInstanceState: android.os.Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+              }
+          }
+          ''', source)
+          if count != 1:
+              raise SystemExit("Unexpected MainActivity template")
+          activity.write_text(source)
           PY
       - run: flutter pub get
       - name: Verify live BAN tile with real Manche addresses

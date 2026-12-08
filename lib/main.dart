@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kIsWeb, defaultTargetPlatform, TargetPlatform;
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
@@ -19,7 +20,7 @@ class GpsMancheApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'GPS Manche',
+      title: 'GPS Libre Manche',
       theme: ThemeData(colorSchemeSeed: Colors.blue, useMaterial3: true),
       home: const MapScreen(),
       debugShowCheckedModeBanner: false,
@@ -74,6 +75,14 @@ class _MapScreenState extends State<MapScreen> {
   int _voiceStage = 0;
   int _voiceEpoch = 0;
   bool _voiceBusy = false;
+  bool _voiceReady = false;
+  Future<void> _voiceStop = Future<void>.value();
+  String? _voiceError;
+  DateTime? _lastFixAt;
+  DateTime? _voiceRetryAfter;
+  LatLng? _displayPosition;
+  Timer? _cameraAnimation;
+  bool _startingFollow = false;
   bool _arrived = false;
   bool _departurePending = false;
   bool _arrivalPending = false;
@@ -81,43 +90,108 @@ class _MapScreenState extends State<MapScreen> {
 
   void _stopVoice() {
     _voiceEpoch++;
+    _voiceRetryAfter = null;
     _voiceStep = -1;
     _voiceStage = 0;
-    unawaited(_silence());
+    _voiceStop = _voiceStop.then((_) => _silence());
   }
 
   Future<void> _silence() async {
-    try { await _tts.stop(); } catch (_) {}
+    try { await _tts.stop().timeout(const Duration(seconds: 3)); } catch (_) {}
   }
 
-  Future<void> _speak(String text) async {
-    if (!_voiceEnabled || !_navigationMode || _voiceBusy || !mounted) return;
+  Future<void> _prepareVoice() async {
+    if (_voiceReady) return;
+    // The Android engine can still be initializing after app launch.
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        final available = await _tts.isLanguageAvailable('fr-FR')
+            .timeout(const Duration(seconds: 4));
+        if (available != true) throw StateError('Voix française indisponible');
+        await _tts.setLanguage('fr-FR');
+        if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+          await _tts.setAudioAttributesForNavigation();
+          // Prefer a female French voice when the engine exposes its gender.
+          try {
+            final voices = await _tts.getVoices;
+            if (voices is List) {
+              for (final voice in voices) {
+                if (voice is! Map) continue;
+                final locale = (voice['locale'] ?? '').toString().toLowerCase().replaceAll('_', '-');
+                if (locale == 'fr-fr' && voice['gender'].toString().toLowerCase() == 'female'
+                    && voice['name'] != null) {
+                  await _tts.setVoice({'name': voice['name'].toString(), 'locale': voice['locale'].toString()});
+                  break;
+                }
+              }
+            }
+          } catch (_) { /* Keep the device's French voice. */ }
+        }
+        await _tts.setSpeechRate(0.48);
+        await _tts.setVolume(1.0);
+        await _tts.awaitSpeakCompletion(true);
+        _voiceReady = true;
+        return;
+      } catch (_) {
+        if (attempt == 2) rethrow;
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+      }
+    }
+  }
+
+  Future<bool> _speak(String text, {bool test = false}) async {
+    if ((!test && (!_voiceEnabled || !_navigationMode)) || _voiceBusy || !mounted) return false;
     final epoch = _voiceEpoch;
     _voiceBusy = true;
+    bool success = false;
     try {
-      if (await _tts.setLanguage('fr-FR') != 1) return;
-      await _tts.setSpeechRate(0.48);
-      await _tts.setVolume(1.0);
-      if (!mounted || epoch != _voiceEpoch || !_voiceEnabled || !_navigationMode) return;
-      await _tts.awaitSpeakCompletion(true);
-      if (!mounted || epoch != _voiceEpoch || !_voiceEnabled || !_navigationMode) return;
-      await _tts.speak(text);
+      await _voiceStop;
+      await _prepareVoice().timeout(const Duration(seconds: 18));
+      if (!mounted || epoch != _voiceEpoch || (!test && (!_voiceEnabled || !_navigationMode))) return false;
+      // Ask for transient audio focus so guidance is audible over other media.
+      final result = await _tts.speak(text, focus: true).timeout(const Duration(seconds: 18));
+      if (!mounted || epoch != _voiceEpoch) return false;
+      if (result == 0 || result == false || result == -1) throw StateError('Lecture vocale refusée');
+      success = true;
+      _voiceRetryAfter = null;
+      if (_voiceError != null) setState(() => _voiceError = null);
+      return true;
     } catch (_) {
-      // Visual guidance remains available when the Android voice is unavailable.
+      _voiceReady = false;
+      await _silence();
+      if (mounted && epoch == _voiceEpoch) {
+        _voiceRetryAfter = DateTime.now().add(const Duration(seconds: 5));
+        setState(() => _voiceError = 'Audio indisponible : vérifiez la voix française et le volume multimédia, puis testez la voix.');
+      }
+      return false;
     } finally {
       _voiceBusy = false;
-      if (mounted) _announceTripEvents();
+      if (mounted && (success || epoch != _voiceEpoch)) _announceTripEvents();
+    }
+  }
+
+  Future<void> _testVoice() async {
+    final played = await _speak('C’est parti ! Vous êtes arrivé à destination.', test: true);
+    if (mounted && played) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Test vocal terminé.')));
     }
   }
 
   void _announceTripEvents() {
-    if (!mounted || !_navigationMode || !_following || !_voiceEnabled || _voiceBusy) return;
+    if (!mounted || !_navigationMode || !_voiceEnabled || _voiceBusy ||
+        (_voiceRetryAfter?.isAfter(DateTime.now()) ?? false)) return;
     if (_departurePending) {
       _departurePending = false;
-      unawaited(_speak('C’est parti !'));
+      final epoch = _voiceEpoch;
+      unawaited(_speak('C’est parti !').then((played) {
+        if (!played && mounted && epoch == _voiceEpoch && !_arrived) _departurePending = true;
+      }));
     } else if (_arrivalPending) {
       _arrivalPending = false;
-      unawaited(_speak('Vous êtes arrivé à destination.'));
+      final epoch = _voiceEpoch;
+      unawaited(_speak('Vous êtes arrivé à destination.').then((played) {
+        if (!played && mounted && epoch == _voiceEpoch && _arrived) _arrivalPending = true;
+      }));
     }
   }
 
@@ -134,22 +208,29 @@ class _MapScreenState extends State<MapScreen> {
     if (arrival && meters <= 20 && (_rawDistanceToEnd ?? double.infinity) <= 25 && !_arrived) {
       setState(() => _arrived = true);
       _voiceStage = 3;
+      _departurePending = false;
       _arrivalPending = _voiceEnabled;
       _announceTripEvents();
       return;
     }
-    if (_arrived || !_voiceEnabled || _voiceBusy || _departurePending) return;
+    if (_arrived || !_voiceEnabled || _voiceBusy || _departurePending ||
+        (_voiceRetryAfter?.isAfter(DateTime.now()) ?? false)) return;
     // Give earlier notice at higher speeds, using distances along the route.
     final speed = (_speedKmh ?? 0) / 3.6;
     final near = (speed * 4).clamp(45.0, 150.0);
     final advance = (speed * 14).clamp(200.0, 500.0);
     final stage = meters <= near ? 2 : (meters <= advance ? 1 : 0);
     if (stage == 0 || stage <= _voiceStage) return;
-    _voiceStage = stage;
     final instruction = arrival ? 'vous arriverez à destination' : step['text'] as String;
     final rounded = (meters / 10).round() * 10;
     final prefix = rounded <= 10 ? '' : 'Dans $rounded mètres, ';
-    unawaited(_speak('$prefix$instruction.'));
+    final epoch = _voiceEpoch;
+    final maneuver = _nextManeuver;
+    unawaited(_speak('$prefix$instruction.').then((played) {
+      if (played && mounted && epoch == _voiceEpoch && maneuver == _nextManeuver) {
+        _voiceStage = stage;
+      }
+    }));
   }
 
   void _toggleVoice() {
@@ -157,6 +238,7 @@ class _MapScreenState extends State<MapScreen> {
     _departurePending = false;
     _arrivalPending = false;
     _stopVoice();
+    if (_voiceEnabled) unawaited(_speak('Guidage vocal activé.', test: true));
     // Resume announcements on the next reliable GPS fix.
   }
   List<Map<String, dynamic>> _suggestions = [];
@@ -259,18 +341,16 @@ class _MapScreenState extends State<MapScreen> {
         return;
       }
       Position p = await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(accuracy: LocationAccuracy.best),
+        locationSettings: _trackingSettings,
       );
       // Refuse an obviously coarse first fix and wait briefly for a better one.
-      if (p.accuracy > 50) {
+      if (p.accuracy > 50 || DateTime.now().difference(p.timestamp) > const Duration(seconds: 4)) {
         setState(() => _message = 'Position imprécise (${p.accuracy.round()} m). Recherche GPS en cours…');
         try {
           p = await Geolocator.getPositionStream(
-            locationSettings: const LocationSettings(
-              accuracy: LocationAccuracy.best,
-              distanceFilter: 0,
-            ),
-          ).firstWhere((fix) => fix.accuracy <= 50)
+            locationSettings: _trackingSettings,
+          ).firstWhere((fix) => fix.accuracy <= 50 &&
+              DateTime.now().difference(fix.timestamp) <= const Duration(seconds: 4))
               .timeout(const Duration(seconds: 15));
         } catch (_) {
           if (mounted) setState(() => _message =
@@ -290,11 +370,27 @@ class _MapScreenState extends State<MapScreen> {
   }
 
 
+  LocationSettings get _trackingSettings => !kIsWeb && defaultTargetPlatform == TargetPlatform.android
+      ? AndroidSettings(accuracy: LocationAccuracy.bestForNavigation,
+          distanceFilter: 0, intervalDuration: const Duration(seconds: 1))
+      : const LocationSettings(accuracy: LocationAccuracy.bestForNavigation, distanceFilter: 0);
+
+  bool _freshFix(Position fix) {
+    final age = DateTime.now().difference(fix.timestamp);
+    return age <= const Duration(seconds: 4) && age >= const Duration(seconds: -2)
+        && (_lastFixAt == null || fix.timestamp.isAfter(_lastFixAt!));
+  }
+
   Future<void> _toggleFollowing() async {
+    if (_startingFollow) return;
     if (_following) {
       _stopVoice();
       await _positionSubscription?.cancel();
       _positionSubscription = null;
+      _speedTimeout?.cancel();
+      _cameraAnimation?.cancel();
+      _displayPosition = null;
+      _lastFixAt = null;
       if (mounted) setState(() {
         _guidanceReliable = false;
         _matchedPosition = null;
@@ -303,6 +399,7 @@ class _MapScreenState extends State<MapScreen> {
       });
       return;
     }
+    _startingFollow = true;
     try {
       if (!await Geolocator.isLocationServiceEnabled()) {
         if (mounted) setState(() => _message = 'Activez la localisation du téléphone.');
@@ -318,23 +415,28 @@ class _MapScreenState extends State<MapScreen> {
         return;
       }
       await _positionSubscription?.cancel();
+      if (!mounted) return;
+      _lastFixAt = null;
+      setState(() {
+        _following = true;
+        _message = 'Recherche de la position GPS en continu…';
+      });
       _positionSubscription = Geolocator.getPositionStream(
-        locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.bestForNavigation,
-          distanceFilter: 2,
-        ),
+        locationSettings: _trackingSettings,
       ).listen((fix) {
-        if (!mounted || !_following || !fix.accuracy.isFinite || fix.accuracy <= 0) return;
+        if (!mounted || !_following || !_freshFix(fix) || !fix.accuracy.isFinite || fix.accuracy <= 0) return;
+        _lastFixAt = fix.timestamp;
         if (fix.accuracy > 100) {
-          setState(() { _guidanceReliable = false; _matchedPosition = null; _speedKmh = null; });
+          _cameraAnimation?.cancel();
+          setState(() { _guidanceReliable = false; _matchedPosition = null; _speedKmh = null; _displayPosition = null; });
           _offRouteFixes = 0;
           _offRouteSince = null;
           return;
         }
         final point = LatLng(fix.latitude, fix.longitude);
         _speedTimeout?.cancel();
-        _speedTimeout = Timer(const Duration(seconds: 10), () {
-          if (mounted) setState(() { _speedKmh = null; _guidanceReliable = false; });
+        _speedTimeout = Timer(const Duration(seconds: 4), () {
+          if (mounted) setState(() { _speedKmh = null; _guidanceReliable = false; _message = 'Signal GPS momentanément indisponible.'; });
         });
         setState(() {
           _speedKmh = fix.accuracy <= 25 && fix.speed.isFinite && fix.speed >= 0
@@ -353,6 +455,9 @@ class _MapScreenState extends State<MapScreen> {
           _controller.move(point, _controller.camera.zoom < 15 ? 16 : _controller.camera.zoom);
         }
       }, onError: (Object error) {
+        _cameraAnimation?.cancel();
+        _displayPosition = null;
+        _speedTimeout?.cancel();
         if (mounted) setState(() {
           _following = false;
           _guidanceReliable = false;
@@ -362,12 +467,10 @@ class _MapScreenState extends State<MapScreen> {
         _positionSubscription?.cancel();
         _positionSubscription = null;
       });
-      if (mounted) setState(() {
-        _following = true;
-        _message = 'Recherche de la position GPS en continu…';
-      });
     } catch (_) {
-      if (mounted) setState(() => _message = 'Impossible de démarrer le suivi GPS.');
+      if (mounted) setState(() { _following = false; _message = 'Impossible de démarrer le suivi GPS.'; });
+    } finally {
+      _startingFollow = false;
     }
   }
 
@@ -403,17 +506,46 @@ class _MapScreenState extends State<MapScreen> {
     // At low speed the compass heading is noisy: retain the previous bearing.
     if (fix.speed >= 2.0 && fix.heading.isFinite && fix.heading >= 0) {
       final delta = (fix.heading - _heading + 540) % 360 - 180;
-      _heading = (_heading + delta * 0.45 + 360) % 360;
+      _heading = (_heading + delta * 0.8 + 360) % 360;
     }
     final turnNear = _distanceToTurn != null && _distanceToTurn! < 180;
     final zoom = turnNear ? 17.5 : (fix.speed >= 17 ? 15.5 : 16.5);
-    _controller.move(point, zoom);
-    _controller.rotate(-_heading);
+    // Interpolate only between actual received fixes, never extrapolate.
+    // Three short frames add at most 150 ms of display latency.
+    _cameraAnimation?.cancel();
+    final from = _displayPosition;
+    if (from == null) {
+      setState(() => _displayPosition = point);
+      _controller.moveAndRotate(point, zoom, -_heading);
+      return;
+    }
+    final initialRotation = _controller.camera.rotation;
+    final targetRotation = -_heading;
+    final rotationDelta = (targetRotation - initialRotation + 540) % 360 - 180;
+    final initialZoom = _controller.camera.zoom;
+    var frame = 0;
+    _cameraAnimation = Timer.periodic(const Duration(milliseconds: 50), (timer) {
+      if (!mounted || !_navigationMode || !_following) {
+        timer.cancel();
+        return;
+      }
+      final t = ++frame / 3;
+      final current = LatLng(
+        from.latitude + (point.latitude - from.latitude) * t,
+        from.longitude + (point.longitude - from.longitude) * t,
+      );
+      setState(() => _displayPosition = current);
+      _controller.moveAndRotate(current, initialZoom + (zoom - initialZoom) * t,
+          initialRotation + rotationDelta * t);
+      if (frame >= 3) timer.cancel();
+    });
   }
 
   Future<void> _toggleNavigationMode() async {
     if (_navigationMode) {
       _stopVoice();
+      _cameraAnimation?.cancel();
+      _displayPosition = null;
       _departurePending = false;
       _arrivalPending = false;
       setState(() { _navigationMode = false; _matchedPosition = null; _guidanceReliable = false; });
@@ -424,7 +556,10 @@ class _MapScreenState extends State<MapScreen> {
       setState(() => _message = 'Calculez d’abord un trajet avec Y aller.');
       return;
     }
+    _arrived = false;
+    _departurePending = _voiceEnabled;
     setState(() => _navigationMode = true);
+    _announceTripEvents();
     if (_position != null) {
       _controller.move(_position!, 17);
       _controller.rotate(-_heading);
@@ -566,7 +701,8 @@ class _MapScreenState extends State<MapScreen> {
       setState(() => _message = 'Choisissez une destination.');
       return;
     }
-    if (_position == null) {
+    if (_position == null || (!_following && !recalculating)) {
+      _position = null;
       setState(() => _startingNavigation = true);
       await _locate();
       if (mounted) setState(() => _startingNavigation = false);
@@ -652,6 +788,8 @@ class _MapScreenState extends State<MapScreen> {
       final distanceKm = (route['distance'] as num).toDouble() / 1000;
       final minutes = ((route['duration'] as num).toDouble() / 60).round();
       _stopVoice();
+      _cameraAnimation?.cancel();
+      _displayPosition = null;
       _arrived = false;
       _arrivalPending = false;
       _departurePending = !recalculating && _voiceEnabled;
@@ -675,12 +813,11 @@ class _MapScreenState extends State<MapScreen> {
         _distanceToTurn = maneuvers.isEmpty ? null : maneuvers[_nextManeuver]['along'] as double;
         _message = 'Navigation activée : ${distanceKm.toStringAsFixed(1)} km, environ $minutes min.';
       });
-      _controller.move(_position ?? start, 17);
-      _controller.rotate(-_heading);
+      _controller.moveAndRotate(_position ?? start, 17, -_heading);
+      _announceTripEvents();
       if (!_following) {
         await _toggleFollowing();
       }
-      _announceTripEvents();
     } catch (_) {
       if (mounted) setState(() {
         if (recalculating) {
@@ -707,6 +844,7 @@ class _MapScreenState extends State<MapScreen> {
     _stopVoice();
     _timer?.cancel();
     _speedTimeout?.cancel();
+    _cameraAnimation?.cancel();
     _positionSubscription?.cancel();
     _search.dispose();
     _controller.dispose();
@@ -785,7 +923,7 @@ class _MapScreenState extends State<MapScreen> {
         if (!_following)
           TextButton.icon(onPressed: _toggleFollowing, icon: const Icon(Icons.gps_fixed),
             label: const Text('Reprendre le suivi GPS')),
-        if (_routing || !_following)
+        if (_routing || !_following || (!_guidanceReliable && !_arrived))
           Text(_message, maxLines: 1, overflow: TextOverflow.ellipsis),
       ]),
     ));
@@ -794,7 +932,7 @@ class _MapScreenState extends State<MapScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: Text(_navigationMode ? 'Navigation' : 'GPS Manche'), actions: [
+      appBar: AppBar(title: Text(_navigationMode ? 'Navigation' : 'GPS Libre Manche'), actions: [
         TextButton.icon(
           onPressed: () => setState(() => _banOverlayEnabled = !_banOverlayEnabled),
           icon: Icon(_banOverlayEnabled ? Icons.layers : Icons.layers_clear),
@@ -802,12 +940,18 @@ class _MapScreenState extends State<MapScreen> {
         ),
         if (_navigationMode)
           IconButton(onPressed: _toggleNavigationMode, icon: const Icon(Icons.close), tooltip: 'Quitter la navigation'),
+        if (!_navigationMode)
+          IconButton(onPressed: _testVoice, icon: const Icon(Icons.record_voice_over), tooltip: 'Tester la voix'),
         IconButton(onPressed: _toggleVoice,
           icon: Icon(_voiceEnabled ? Icons.volume_up : Icons.volume_off),
           tooltip: _voiceEnabled ? 'Couper le guidage vocal' : 'Activer le guidage vocal'),
       ]),
       body: Column(children: [
         if (_navigationMode) _navigationBanner(),
+        if (_voiceError != null) Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          child: Text(_voiceError!, style: const TextStyle(color: Colors.deepOrange), maxLines: 3),
+        ),
         if (!_navigationMode) Padding(
           padding: const EdgeInsets.all(12),
           child: Row(children: [
@@ -915,7 +1059,7 @@ class _MapScreenState extends State<MapScreen> {
                 Marker(point: _selected!, width: 44, height: 44,
                   child: const Icon(Icons.place, size: 42, color: Colors.red)),
               if (_position != null)
-                Marker(point: _navigationMode ? (_matchedPosition ?? _position!) : _position!, width: 32, height: 32,
+                Marker(point: _navigationMode ? (_displayPosition ?? _matchedPosition ?? _position!) : _position!, width: 32, height: 32,
                   child: const Icon(Icons.my_location, size: 30, color: Colors.blue)),
             ]),
             RichAttributionWidget(
