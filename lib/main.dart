@@ -493,9 +493,10 @@ class _MapScreenState extends State<MapScreen> {
     final now = DateTime.now();
     _offRouteSince ??= now;
     _offRouteFixes++;
-    if (_offRouteFixes < 3 || now.difference(_offRouteSince!).inSeconds < 5 ||
+    // Confirm departure with consecutive reliable fixes; avoid overlapping requests.
+    if (_offRouteFixes < 2 || now.difference(_offRouteSince!) < const Duration(seconds: 2) ||
         (_lastRecalculation != null &&
-        now.difference(_lastRecalculation!).inSeconds < 30)) return;
+        now.difference(_lastRecalculation!) < const Duration(seconds: 8))) return;
     _offRouteFixes = 0;
     _offRouteSince = null;
     _lastRecalculation = now;
