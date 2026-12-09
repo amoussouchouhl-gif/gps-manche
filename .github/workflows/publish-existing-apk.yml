@@ -1,0 +1,30 @@
+name: Publish existing signed APK
+on:
+  push:
+    branches: [fix/recalcul-rapide]
+    paths: ['.github/workflows/publish-existing-apk.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download verified signed build
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 48094236862
+          name: gps-manche-signed-release-apk
+          path: apk
+      - name: Publish public beta release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          apk="$(find apk -type f -name '*.apk' -print -quit)"
+          test -n "$apk"
+          cp "$apk" GPS-Libre-Manche-0.1.8.apk
+          gh release create v0.1.8-beta GPS-Libre-Manche-0.1.8.apk --target 071801bd34c0644f23c96ce9e96a50bed1561dcb --title 'GPS Libre Manche 0.1.8 — Bêta' --notes 'APK Android signé, recalcul rapide de l’itinéraire. Version bêta.' --prerelease
