@@ -1,7 +1,7 @@
 name: Publish existing signed APK
 on:
   push:
-    branches: [fix/recalcul-rapide]
+    branches: [fix/voies-ban-sans-numero]
     paths: ['.github/workflows/publish-existing-apk.yml']
   workflow_dispatch:
 permissions:
@@ -15,7 +15,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 48094236862
+          run-id: 49239358166
           name: gps-manche-signed-release-apk
           path: apk
       - name: Publish public beta release
@@ -26,5 +26,5 @@ jobs:
           set -euo pipefail
           apk="$(find apk -type f -name '*.apk' -print -quit)"
           test -n "$apk"
-          cp "$apk" GPS-Libre-Manche-0.1.8.apk
-          gh release create v0.1.8-beta GPS-Libre-Manche-0.1.8.apk --target 071801bd34c0644f23c96ce9e96a50bed1561dcb --title 'GPS Libre Manche 0.1.8 — Bêta' --notes 'APK Android signé, recalcul rapide de l’itinéraire. Version bêta.' --prerelease
+          cp "$apk" GPS-Libre-Manche-0.1.9.apk
+          gh release create v0.1.9-beta GPS-Libre-Manche-0.1.9.apk --target 4232e6291d8a1bc03a2a5a0a96c53bafc15b6ef2 --title 'GPS Libre Manche 0.1.9 — Bêta' --notes 'APK Android signé : voies BAN sans numéro, lieux-dits, guidage et recalcul rapide conservés. Version bêta.' --prerelease
