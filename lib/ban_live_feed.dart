@@ -12,7 +12,9 @@ const _n = 1 << banTileZoom;
 class BanLiveAddress {
   final LatLng point;
   final String id, street, town, commune;
-  const BanLiveAddress(this.point, this.id, this.street, this.town, this.commune);
+  final bool isToponym;
+  const BanLiveAddress(this.point, this.id, this.street, this.town, this.commune,
+      {this.isToponym = false});
 }
 
 int _tileX(double lon) => ((lon + 180) / 360 * _n).floor().clamp(0, _n - 1).toInt();
@@ -47,10 +49,16 @@ Future<List<BanLiveAddress>> fetchBanTile(http.Client client, String key) async 
   if (response.statusCode != 200) throw HttpException('BAN HTTP ${response.statusCode}');
   final bytes = response.bodyBytes;
   final decoded = bytes.length >= 2 && bytes[0] == 31 && bytes[1] == 139 ? gzip.decode(bytes) : bytes;
+  return decodeBanTile(decoded, x, y);
+}
+
+/// Decode both official layers from the same response, without extra requests.
+List<BanLiveAddress> decodeBanTile(List<int> decoded, int x, int y) {
   final tile = mvt.VectorTile.fromBuffer(decoded);
   final result = <BanLiveAddress>[];
   for (final layer in tile.layers) {
-    if (layer.name != 'adresses' || layer.extent <= 0) continue;
+    final isToponym = layer.name == 'toponymes';
+    if ((!isToponym && layer.name != 'adresses') || layer.extent <= 0) continue;
     for (final feature in layer.features) {
       if (feature.type != mvt.VectorTile_GeomType.POINT) continue;
       final tags = <String, String>{};
@@ -58,11 +66,36 @@ Future<List<BanLiveAddress>> fetchBanTile(http.Client client, String key) async 
         final k = feature.tags[i], v = feature.tags[i + 1];
         if (k >= layer.keys.length || v >= layer.values.length) continue;
         final value = layer.values[v];
-        if (value.hasStringValue()) tags[layer.keys[k]] = value.stringValue;
+        final key = layer.keys[k];
+        if (value.hasStringValue()) {
+          tags[key] = value.stringValue;
+        } else if (key == 'nbNumeros') {
+          if (value.hasUintValue()) {
+            tags[key] = value.uintValue.toString();
+          } else if (value.hasIntValue()) {
+            tags[key] = value.intValue.toString();
+          } else if (value.hasSintValue()) {
+            tags[key] = value.sintValue.toString();
+          } else if (value.hasDoubleValue()) {
+            tags[key] = value.doubleValue.toString();
+          } else if (value.hasFloatValue()) {
+            tags[key] = value.floatValue.toString();
+          }
+        }
       }
-      final id = tags['id'], name = tags['nomVoie'], town = tags['nomCommune'], commune = tags['codeCommune'];
-      if (id == null || name == null || town == null || commune == null ||
-          id.isEmpty || name.isEmpty || !commune.startsWith('50')) continue;
+      final name = tags['nomVoie'], commune = tags['codeCommune'];
+      if (name == null || commune == null ||
+          name.trim().isEmpty || !commune.startsWith('50')) continue;
+      final town = tags['nomCommune'] ?? (isToponym ? commune : null);
+      final id = tags['id'] ?? (isToponym ? '$commune|$name' : null);
+      if (id == null || town == null || id.isEmpty) continue;
+      if (isToponym) {
+        final count = num.tryParse(tags['nbNumeros'] ?? '');
+        final type = tags['type'];
+        // Missing counts are retained, as on the public map. The official
+        // toponym is a point, not an inferred link to an OSM road segment.
+        if (count != null && count > 0 && type != 'lieu-dit' && type != 'lieudit') continue;
+      }
       final g = feature.geometry;
       // Point geometry starts with MoveTo (command id 1); first point only.
       if (g.length < 3 || (g[0] & 7) != 1 || (g[0] >> 3) < 1) continue;
@@ -73,7 +106,8 @@ Future<List<BanLiveAddress>> fetchBanTile(http.Client client, String key) async 
       final v = math.pi * (1 - 2 * py / _n);
       final lat = math.atan((math.exp(v) - math.exp(-v)) / 2) * 180 / math.pi;
       if (lat < 48.3 || lat > 50 || lon < -2.1 || lon > -.5) continue;
-      result.add(BanLiveAddress(LatLng(lat, lon), id, name, town, commune));
+      result.add(BanLiveAddress(LatLng(lat, lon), id, name, town, commune,
+          isToponym: isToponym));
     }
   }
   return result;

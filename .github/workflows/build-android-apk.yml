@@ -61,6 +61,8 @@ jobs:
         run: dart run tool/check_ban_live.dart
       - name: Analyze application code
         run: flutter analyze --no-fatal-infos lib
+      - name: Test BAN toponyms and address decoding
+        run: dart run tool/check_ban_toponymes.dart
       - name: Require permanent signing credentials
         env:
           KEYSTORE_BASE64: ${{ secrets.GPS_MANCHE_KEYSTORE_BASE64 }}

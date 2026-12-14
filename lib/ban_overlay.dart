@@ -91,13 +91,20 @@ class _BanOverlayLayerState extends State<BanOverlayLayer> with WidgetsBindingOb
         })));
       }
       final groups = <String, Map<String, BanLiveAddress>>{};
+      final toponyms = <String, _BanAnchor>{};
       for (final address in batches.expand((batch) => batch)) {
+        if (address.isToponym) {
+          // Official names without numbered addresses are already valid anchors.
+          toponyms[address.id] = _BanAnchor(address.point, address.street,
+              address.town, '${address.commune}|${address.street}', priority: true);
+          continue;
+        }
         final lat = (address.point.latitude / .004).floor();
         final lon = (address.point.longitude / .004).floor();
         final key = '${address.commune}|${address.street}';
         (groups['$key|$lat|$lon'] ??= {})[address.id] = address;
       }
-      final anchors = <_BanAnchor>[];
+      final anchors = <_BanAnchor>[...toponyms.values];
       for (final group in groups.values) {
         if (group.length < 2) continue;
         final addresses = group.values.toList();
@@ -196,7 +203,10 @@ class _BanOverlayLayerState extends State<BanOverlayLayer> with WidgetsBindingOb
         final isFailed = key.isNotEmpty && _failed == key;
         final source = isLive ? _live : data.anchors;
         final visible = source.where((entry) => bounds.contains(entry.point)).toList()
-          ..sort((a, b) => _square(a.point, center).compareTo(_square(b.point, center)));
+          ..sort((a, b) {
+            if (a.priority != b.priority) return a.priority ? -1 : 1;
+            return _square(a.point, center).compareTo(_square(b.point, center));
+          });
         final segments = data.approved.where((entry) =>
             entry.points.any(bounds.contains)).toList();
         final markers = <Marker>[];
@@ -274,7 +284,8 @@ LatLng? _coordinate(dynamic lat, dynamic lon) {
 class _BanAnchor {
   final LatLng point;
   final String name, town, key;
-  const _BanAnchor(this.point, this.name, this.town, this.key);
+  final bool priority;
+  const _BanAnchor(this.point, this.name, this.town, this.key, {this.priority = false});
 }
 
 class _OverlayData {
